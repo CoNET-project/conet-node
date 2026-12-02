@@ -19,7 +19,13 @@ KEYRING = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
 STATE = Path("/var/lib/conet-ubuntu-26.04-upgrade")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 UNITS = ("conet.service", "conet-node.service", "conet-signer.service", "conet-node-first-start.service")
-INSTALL = re.compile(r"Inst ([a-z0-9][a-z0-9.+-]*)(?::amd64)? \[([^\s\]]+)\] \((\S+) .*\[(amd64|all)\]\)")
+PACKAGE_NAME = r"[a-z0-9][a-z0-9.+-]*"
+QUALIFIED_PACKAGE = rf"{PACKAGE_NAME}:[a-z0-9][a-z0-9-]*"
+# APT emits zero or more dependency pairs, then an optional list of temporarily broken packages.
+INSTALL = re.compile(
+    rf"Inst ({PACKAGE_NAME})(?::amd64)? \[([^\s\]]+)\] \((\S+) [^\[\]()\r\n]*\[(amd64|all)\]\)"
+    rf"(?: \[{QUALIFIED_PACKAGE} on {QUALIFIED_PACKAGE}\])*(?: \[(?:{QUALIFIED_PACKAGE} )*\])?"
+)
 SUMMARY = re.compile(r"(\d+) upgraded, (\d+) newly installed, (\d+) to remove")
 NEW_SUMMARY = re.compile(r"Upgrading: (\d+), Installing: (\d+), Removing: (\d+)")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
@@ -104,8 +110,7 @@ def simulation(output, installed):
             raise UpgradeError("APT proposed removing a package")
         if not line.startswith("Inst "):
             continue
-        # APT can append an empty diagnostic after the package description.
-        match = INSTALL.fullmatch(line.removesuffix(" []"))
+        match = INSTALL.fullmatch(line)
         if not match:
             raise UpgradeError("APT proposed an addition or an unrecognized operation")
         package, before, after, arch = match.groups()
@@ -261,6 +266,7 @@ def upgrade(scratch, evidence, sources, sealed_plan, plan_only):
     require_cutover_idle(unit_state())
     if updates:
         apply_plan(scratch, evidence, env, apt, proposal)
+        run((*apt, "check"), env, evidence / "apt-check-after.txt")
     else:
         verify_no_change(before)
     expected = before | {key: versions[1] for key, versions in updates.items()}
