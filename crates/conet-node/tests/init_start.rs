@@ -345,7 +345,7 @@ fn substitute(tokens: &[String], env: &BTreeMap<&str, &str>) -> Vec<String> {
 }
 
 #[test]
-fn without_init_json_the_new_unit_and_node_env_give_the_flags_of_the_old_unit() {
+fn without_init_json_the_unit_uses_the_original_mailbox_and_keeps_the_old_network_defaults() {
     let new_unit = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/apt/systemd/conet-node.service"),
     )
@@ -369,7 +369,7 @@ fn without_init_json_the_new_unit_and_node_env_give_the_flags_of_the_old_unit() 
     let merged = conet_node::init_args::merge(&new_argv, None, &settings, &|| vec![]).unwrap();
     let new = flag_pairs(&merged.argv);
     let mut old = old;
-    // The only difference in the file itself is the added --init-config flag.
+    // The installed unit takes the TS mailbox via its mount and retains the other defaults.
     assert_eq!(
         new.get("--init-config").map(String::as_str),
         Some("/etc/conet-node/init.json")
@@ -377,6 +377,13 @@ fn without_init_json_the_new_unit_and_node_env_give_the_flags_of_the_old_unit() 
     let mut new = new;
     new.remove("--init-config");
     old.remove("--init-config");
+    assert_eq!(
+        new.remove("--ts-mailbox-dir").as_deref(),
+        Some("/run/conet-node/ts-mailbox")
+    );
+    assert!(!new.contains_key("--mailbox-db"));
+    assert!(new_unit.contains("BindPaths=/home/peter/.data:/run/conet-node/ts-mailbox:norbind"));
+    old.remove("--mailbox-db");
     assert_eq!(
         new, old,
         "an upgraded node would start differently with only node.env"

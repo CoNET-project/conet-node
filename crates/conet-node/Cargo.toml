@@ -25,6 +25,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 alloy-sol-types = { version = "1", features = ["json"] }
 alloy-primitives = "1"
 redb = "4"
+rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-acme = { version = "0.15", features = ["tokio"] }

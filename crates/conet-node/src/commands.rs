@@ -519,6 +519,25 @@ async fn mailbox_listen(mut stream: Conn, peer: SocketAddr, c: Value, ctx: Arc<N
         },
         None => None,
     };
+    // Read the offline backlog before advertising a successful SSE listen. An
+    // inaccessible mailbox must not look like an empty backlog to the caller.
+    let pending = match &user_key {
+        Some(key) => {
+            let store = ctx.mailbox.store.clone();
+            let key = key.clone();
+            match tokio::task::spawn_blocking(move || store.pending_result(&key)).await {
+                Ok(Ok(items)) => items,
+                Ok(Err(_)) | Err(_) => {
+                    let body = json!({ "ok": false, "error": crate::mailbox::STORE_FAILED });
+                    let _ = stream
+                        .write_all(&http::service_unavailable(&body.to_string()))
+                        .await;
+                    return;
+                }
+            }
+        }
+        None => Vec::new(),
+    };
     let epoch = ctx.chain.block.load(Ordering::Relaxed);
     let notices = ctx.notices.clone();
     let hash = tokio::task::spawn_blocking(move || notices.sign_epoch(epoch))
@@ -545,12 +564,10 @@ async fn mailbox_listen(mut stream: Conn, peer: SocketAddr, c: Value, ctx: Arc<N
         return;
     }
     // Offline flush: everything not yet ACKed (kept until the client acknowledges it).
-    if let Some(k) = &user_key {
-        for item in ctx.mailbox.store.pending(k) {
-            let f = sealed_frame(&json!({ "data": item.armor }).to_string(), &key);
-            if stream.write_all(&f).await.is_err() {
-                return;
-            }
+    for item in pending {
+        let f = sealed_frame(&json!({ "data": item.armor }).to_string(), &key);
+        if stream.write_all(&f).await.is_err() {
+            return;
         }
     }
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LISTEN_QUEUE);

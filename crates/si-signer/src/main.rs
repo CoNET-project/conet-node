@@ -21,7 +21,7 @@
 //!        topUp entry for AUTO-TOPUP (see topup.example.json); both or neither.
 //! The KEK comes from systemd-creds (`$CREDENTIALS_DIRECTORY/conet-node-kek`); `--insecure-kek-file`
 //! exists for tests and local networks only.
-use si_signer::{atomic, first_start, init_config, kek, keystore, server, ts_setup};
+use si_signer::{atomic, first_start, init_config, kek, keystore, server, service_ready, ts_setup};
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -400,6 +400,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _ = std::fs::remove_file(&socket);
             let listener = tokio::net::UnixListener::bind(&socket)?;
             set_mode(&socket, 0o660)?;
+            service_ready::notify()?;
             server::serve(listener, signer).await?;
         }
         _ => eprintln!(

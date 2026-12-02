@@ -95,9 +95,11 @@ class Stage(unittest.TestCase):
         self.assertIn("--evidence-log /var/lib/conet-node/evidence/evidence.jsonl", node)
         self.assertIn("\nAssertPathExists=/var/lib/conet-signer/keystore.json", signer)
         self.assertNotIn("ConditionPathExists", signer)
-        for word in ("systemctl", "enable", "restart", "start ", "stop ", "reload"):
+        for word in ("systemctl", "enable", "restart ", "start ", "stop ", "reload"):
             self.assertNotIn(word, "\n".join(l for l in post.splitlines() if not l.lstrip().startswith("#")), word)
         self.assertIn("[Install]", node)
+        self.assertIn("multi-user.target.wants/$unit", post)
+        self.assertIn('readlink -f -- "$link"', post)
 
     def test_first_start_units_are_non_interactive_and_chained(self):
         root = b.ROOT / "deploy/apt"
@@ -123,6 +125,18 @@ class Stage(unittest.TestCase):
         self.assertIn("ExecStart=/usr/lib/conet-node/conet-signer first-start", first)
         self.assertIn("\nRequires=conet-node-first-start.service\n", signer)
         self.assertIn("conet-node-first-start.service", [w for l in signer.splitlines() if l.startswith("After=") for w in l[6:].split()])
+        for unit in (first, signer):
+            self.assertIn("\nRefuseManualStart=yes\n", unit)
+            self.assertIn("\nRefuseManualStop=yes\n", unit)
+            self.assertIn("\nPartOf=conet-node.service\n", unit)
+            self.assertNotIn("[Install]", unit)
+        for unit in (signer, node):
+            self.assertIn("\nType=notify\nNotifyAccess=main\n", unit)
+        self.assertIn("\nProtectHome=yes\n", node)
+        self.assertIn("BindPaths=/home/peter/.data:/run/conet-node/ts-mailbox:norbind", node)
+        self.assertIn("--ts-mailbox-dir /run/conet-node/ts-mailbox", node)
+        self.assertNotIn("--prepare-mailbox-db", node)
+        self.assertNotIn("--mailbox-db", node)
         # The node unit hands settings to the process through init.json / node.env, never as
         # ${VAR} flags that an empty value would turn into a valueless flag.
         self.assertNotIn("${", node)

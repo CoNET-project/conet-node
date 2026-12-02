@@ -1080,6 +1080,7 @@ dependencies = [
  "rcgen 0.14.10",
  "redb",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-acme",
  "serde",

@@ -3,6 +3,7 @@
 use conet_node::store::{DiskStore, MailboxStore, SaveResult, Stored};
 use rand_core::{OsRng, RngCore};
 use std::net::TcpStream;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ impl Node {
             .env_remove("CONET_RPC")
             .env_remove("BEAMIO_API_BASE")
             .env_remove("CONET_PUBLIC_IP")
+            .env_remove("NOTIFY_SOCKET")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -224,6 +226,104 @@ fn a_node_with_its_database_starts_as_before() {
 }
 
 #[test]
+fn ts_mailbox_startup_notifies_only_after_both_listeners_bind() {
+    let n = Node::new();
+    let data = n.p(".data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("0123456789ABCDEF.json"), br#"["test armor"]"#).unwrap();
+    let before = tree(&data);
+
+    let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(n.p("tls-cert"), signed.cert.pem()).unwrap();
+    std::fs::write(n.p("tls-key"), signed.signing_key.serialize_pem()).unwrap();
+    let held_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_https = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = held_http.local_addr().unwrap();
+    let https = held_https.local_addr().unwrap();
+    let notify_path = n.p("notify");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    let make_command = |path: &Path| {
+        let health = loop {
+            let port = free_port();
+            if port != http.port() && port != https.port() {
+                break port;
+            }
+        };
+        let mut c = n.command(
+            &[
+                "--listen",
+                &http.to_string(),
+                "--tls-listen",
+                &https.to_string(),
+            ],
+            health,
+        );
+        c.arg("--ts-mailbox-dir")
+            .arg(path)
+            .arg("--tls-cert")
+            .arg(n.p("tls-cert"))
+            .arg("--tls-key")
+            .arg(n.p("tls-key"))
+            .env("NOTIFY_SOCKET", &notify_path);
+        c
+    };
+
+    notify.set_nonblocking(true).unwrap();
+    let mut message = [0u8; 64];
+    assert!(!make_command(&data).output().unwrap().status.success());
+    assert_eq!(
+        notify.recv(&mut message).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(held_https);
+    assert!(!make_command(&data).output().unwrap().status.success());
+    assert_eq!(
+        notify.recv(&mut message).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(held_http);
+    assert!(!make_command(&n.p("absent"))
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        notify.recv(&mut message).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!n.p("absent").exists());
+
+    let cert = std::fs::read(n.p("tls-cert")).unwrap();
+    std::fs::write(n.p("tls-cert"), b"invalid PEM").unwrap();
+    assert!(!make_command(&data).output().unwrap().status.success());
+    assert_eq!(
+        notify.recv(&mut message).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    std::fs::write(n.p("tls-cert"), cert).unwrap();
+
+    notify.set_nonblocking(false).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut child = make_command(&data).spawn().unwrap();
+    let received = notify.recv(&mut message);
+    let listeners = (reachable(http.port()), reachable(https.port()));
+    if child.try_wait().unwrap().is_none() {
+        let stopped = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(stopped.success());
+        child.wait().unwrap();
+    }
+    assert_eq!(&message[..received.unwrap()], b"READY=1");
+    assert_eq!(listeners, (true, true));
+    assert_eq!(tree(&data), before);
+    assert!(!n.p("mailbox.redb").exists());
+}
+
+#[test]
 fn an_export_from_a_database_that_is_not_there_fails_and_creates_nothing() {
     let n = Node::new();
     let ts = n.p("ts");
@@ -357,38 +457,41 @@ fn a_marker_for_another_path_is_refused() {
 }
 
 #[test]
-fn the_shipped_units_prepare_the_database_they_then_open_and_the_package_leaves_the_upgrade_record()
-{
+fn the_shipped_unit_uses_ts_files_and_upgrades_keep_the_legacy_record() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let unit = std::fs::read_to_string(root.join("deploy/apt/systemd/conet-node.service")).unwrap();
     let joined = unit.replace("\\\n", " ");
-    let line = |p: &str| {
-        joined
-            .lines()
-            .find(|l| l.starts_with(p))
-            .unwrap_or_else(|| panic!("{p} line"))
-            .split_whitespace()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    };
-    let (pre, exec) = (line("ExecStartPre="), line("ExecStart="));
-    let value = |l: &[String], f: &str| l[l.iter().position(|t| t == f).unwrap() + 1].clone();
-    assert!(pre.contains(&"--prepare-mailbox-db".to_string()));
-    assert_eq!(value(&pre, "--mailbox-db"), value(&exec, "--mailbox-db"));
-    assert!(value(&pre, "--mailbox-marker").starts_with("/var/lib/conet-node/"));
-    let record = value(&pre, "--mailbox-upgrade-record");
-    assert!(
-        !record.starts_with("/var/lib/conet-node/"),
-        "the record must not live in the service's own directory"
-    );
+    let exec: Vec<_> = joined
+        .lines()
+        .find(|line| line.starts_with("ExecStart="))
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert!(exec
+        .windows(2)
+        .any(|pair| pair == ["--ts-mailbox-dir", "/run/conet-node/ts-mailbox"]));
+    assert!(!unit.contains("--prepare-mailbox-db"));
+    assert!(!exec.contains(&"--mailbox-db"));
     let post = std::fs::read_to_string(root.join("deploy/apt/debian/postinst")).unwrap();
-    assert!(post.contains(&record), "{post}");
+    assert!(post.contains("/var/lib/conet-node-install/upgraded"));
 
     // the maintainer script itself, with its paths redirected into a scratch directory
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("install");
     let script = post
         .replace("/var/lib/conet-node-install", dir.to_str().unwrap())
+        .replace(
+            "/etc/systemd/system",
+            d.path().join("etc").to_str().unwrap(),
+        )
+        .replace(
+            "/run/systemd/system",
+            d.path().join("run").to_str().unwrap(),
+        )
+        .replace(
+            "/usr/lib/systemd/system",
+            d.path().join("lib").to_str().unwrap(),
+        )
         .replace("/usr/bin/systemd-", "/nonexistent/systemd-");
     let run = |args: &[&str]| {
         assert!(Command::new("sh")

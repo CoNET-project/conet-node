@@ -10,13 +10,19 @@ After=local-fs.target conet-node-first-start.service
 # The first-start unit makes (or checks) the KEK credential and the keystore before this unit runs.
 # If it refuses, this unit and conet-node (which Requires this one) do not start.
 Requires=conet-node-first-start.service
+PartOf=conet-node.service
+RefuseManualStart=yes
+RefuseManualStop=yes
+StopWhenUnneeded=yes
 # Never start without a keystore: conet-node-first-start.service must have made or checked it. An
 # Assert (not a Condition) makes a missing keystore a failure, so conet-node, which Requires this
 # unit, does not start either.
 AssertPathExists=/var/lib/conet-signer/keystore.json
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=90
 User=conet-signer
 Group=conet-signer
 LoadCredentialEncrypted=conet-node-kek:/etc/credstore.encrypted/conet-node-kek
@@ -51,6 +57,3 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 UMask=0077
-
-[Install]
-WantedBy=multi-user.target

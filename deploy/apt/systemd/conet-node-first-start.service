@@ -11,6 +11,10 @@ Description=CoNET node first start (identity and KEK, once)
 Documentation=https://github.com/CoNET-project/conet-node
 After=local-fs.target
 Before=conet-signer.service
+PartOf=conet-node.service
+RefuseManualStart=yes
+RefuseManualStop=yes
+StopWhenUnneeded=yes
 
 [Service]
 Type=oneshot
@@ -41,6 +45,3 @@ MemoryDenyWriteExecute=yes
 LockPersonality=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native
-
-[Install]
-WantedBy=multi-user.target

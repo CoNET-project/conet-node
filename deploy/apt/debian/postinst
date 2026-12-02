@@ -1,15 +1,24 @@
 #!/bin/sh
-# Creates the two service accounts and the keystore directory. It never starts, stops, enables,
-# restarts or reloads anything, and never touches another package's unit.
+# Creates service accounts and directories. On upgrade, remove the old APT-created boot links
+# for the two units that are now dependencies. Never ask the service manager to change anything.
 set -e
 case "$1" in
 configure)
-    # Configured over an earlier version: leave a root-owned record, so that a missing mailbox database is never replaced by a new one.
     if [ -n "${2:-}" ]; then
+        # Keep the explicit legacy Redb preparation tool's fail-closed upgrade guard.
         mkdir -p -m 0755 /var/lib/conet-node-install
         if [ ! -e /var/lib/conet-node-install/upgraded ]; then
             printf '%s\n' "$2" > /var/lib/conet-node-install/upgraded
         fi
+        for directory in /etc/systemd/system /run/systemd/system; do
+            for unit in conet-node-first-start.service conet-signer.service; do
+                link="$directory/multi-user.target.wants/$unit"
+                if [ -L "$link" ] &&
+                    [ "$(readlink -f -- "$link")" = "$(readlink -f -- "/usr/lib/systemd/system/$unit")" ]; then
+                    rm -- "$link"
+                fi
+            done
+        done
     fi
     if [ -x /usr/bin/systemd-sysusers ]; then
         /usr/bin/systemd-sysusers /usr/lib/sysusers.d/conet-node.conf

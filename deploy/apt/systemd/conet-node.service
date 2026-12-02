@@ -11,29 +11,28 @@ StartLimitIntervalSec=300
 StartLimitBurst=10
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=180
 User=conet-node
 Group=conet-node
 SupplementaryGroups=conet-signer
 StateDirectory=conet-node conet-node/evidence
 StateDirectoryMode=0750
+RuntimeDirectory=conet-node
+RuntimeDirectoryMode=0750
 EnvironmentFile=/etc/conet-node/node.env
 # The listen ports, RPC, API base and public address come from /etc/conet-node/init.json and, for
 # a node that only has node.env, from CONET_RPC / BEAMIO_API_BASE / CONET_PUBLIC_IP: the process
 # merges them itself (flag > init.json > node.env > auto-detect > default 80/443). Nothing here
 # expands an empty variable into a valueless flag, and an explicit flag added by hand still wins.
-# The node never creates its mailbox database. This step does, once, on a new installation; where the marker or the package's upgrade record
-# says a database should be there and it is not, it fails and the node does not start.
-ExecStartPre=/usr/lib/conet-node/conet-node \
-  --prepare-mailbox-db \
-  --mailbox-db /var/lib/conet-node/mailbox.redb \
-  --mailbox-marker /var/lib/conet-node/mailbox.installed \
-  --mailbox-upgrade-record /var/lib/conet-node-install/upgraded
+# Keep the TS mailbox files in place while exposing only this directory to the network process.
+BindPaths=/home/peter/.data:/run/conet-node/ts-mailbox:norbind
 ExecStart=/usr/lib/conet-node/conet-node \
   --init-config /etc/conet-node/init.json \
   --acme-cache /var/lib/conet-node/acme \
   --signer-socket /run/conet-signer/signer.sock \
-  --mailbox-db /var/lib/conet-node/mailbox.redb \
+  --ts-mailbox-dir /run/conet-node/ts-mailbox \
   --health-listen 127.0.0.1:9180 \
   --evidence-log /var/lib/conet-node/evidence/evidence.jsonl
 Restart=always

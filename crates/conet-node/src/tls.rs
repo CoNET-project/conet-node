@@ -68,6 +68,15 @@ pub async fn serve_tls(
     ctx: Arc<NodeCtx>,
     src: TlsSource,
 ) -> std::io::Result<()> {
+    prepare_tls(listener, ctx, src)?.await
+}
+
+/// Validate TLS setup before returning an accept loop to the managed caller.
+pub fn prepare_tls(
+    listener: TcpListener,
+    ctx: Arc<NodeCtx>,
+    src: TlsSource,
+) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>>> {
     let (default_cfg, challenge_cfg) = match src {
         TlsSource::Static { cert_pem, key_pem } => (static_config(&cert_pem, &key_pem)?, None),
         TlsSource::Acme {
@@ -101,6 +110,15 @@ pub async fn serve_tls(
             (dns01_config(slot), None)
         }
     };
+    Ok(accept_tls(listener, ctx, default_cfg, challenge_cfg))
+}
+
+async fn accept_tls(
+    listener: TcpListener,
+    ctx: Arc<NodeCtx>,
+    default_cfg: Arc<ServerConfig>,
+    challenge_cfg: Option<Arc<ServerConfig>>,
+) -> std::io::Result<()> {
     let slots = Arc::new(Semaphore::new(ctx.max_connections));
     loop {
         let (tcp, peer) = listener.accept().await?;

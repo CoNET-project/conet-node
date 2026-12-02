@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build the `conet-node` APT package from this checkout (Linux, needs dpkg-deb unless --stage-only).
 
-The package carries the two binaries, their systemd units, sysusers and tmpfiles snippets, one
-maintainer script (creates the accounts; never starts, stops, enables, restarts or reloads anything),
-the example environment files and the docs. Under /etc the package only creates the empty directory /etc/credstore.encrypted (tmpfiles).
+The package carries the two binaries, their systemd units, account and directory definitions,
+the maintainer script, example configuration and documentation. The
+maintainer script removes legacy boot links to internal units and never invokes the service manager.
 
 Version: `<workspace version>+git<UTC commit date YYYYMMDD>.<8-char commit>-1`, for example
 `0.0.1+git20261127.1a2b3c4d-1`. It must sort above the version it replaces. Same-day rule: a second commit on one date may have a smaller hash and then needs `--timestamp-version`
@@ -175,9 +175,9 @@ def stage(out, bin_dir, version, epoch, git_dir=ROOT):
         f"Maintainer: {MAINTAINER}\nInstalled-Size: {size_kib}\nDepends: {DEPENDS}\nHomepage: {HOMEPAGE}\n"
         "Description: CoNET node (Rust)\n"
         " Entry, forwarding and mailbox node for CoNET chat, with its key-holding signer process.\n"
-        " Ships the binaries, three systemd units (not enabled), sysusers and tmpfiles snippets and\n"
-        " example environment files. The maintainer script creates two accounts and two directories;\n"
-        " it never starts or restarts a service.\n"
+        " Ships the binaries, systemd units, sysusers and tmpfiles snippets and\n"
+        " example environment files. Only conet-node.service has boot enablement instructions.\n"
+        " The maintainer script does not invoke the service manager.\n"
     )
     (deb / "control").write_text(control)
     (deb / "md5sums").write_text("".join(f"{hashlib.md5((tree / r).read_bytes()).hexdigest()}  {r}\n" for r, _ in entries))

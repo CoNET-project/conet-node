@@ -7,11 +7,13 @@ use conet_node::push::{Push, VoiceCall};
 use conet_node::route::RouteTable;
 use conet_node::server::{self, NodeCtx};
 use conet_node::store::{armor_hash, MailboxStore, MemoryStore};
+use conet_node::ts_mailbox_store::TsMailboxStore;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use serde_json::{json, Value};
 use si_crypto::{eth::EthKey, opgp};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -103,7 +105,7 @@ struct Net {
     g: Value,
     a: SocketAddr,
     push: Arc<RecordingPush>,
-    store_b: Arc<MemoryStore>,
+    store_b: Arc<dyn MailboxStore>,
     user_key: String,
     health: SocketAddr,
     b_key: String,
@@ -113,6 +115,10 @@ struct Net {
 }
 
 async fn start() -> Net {
+    start_with_mailbox(None).await
+}
+
+async fn start_with_mailbox(ts_directory: Option<&Path>) -> Net {
     let g = golden();
     let (ka, ida) = si_core::node::load_route(
         g["keys"]["nodeA"]["armoredPrivate"].as_str().unwrap(),
@@ -151,7 +157,10 @@ async fn start() -> Net {
     let (ev_a, ev_b) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
     ca.user_routes = Some(chain.clone());
     ca.evidence = Some(Arc::new(EvidenceLog::open(&ev_a, &ida).unwrap()));
-    let store_b = Arc::new(MemoryStore::default());
+    let store_b: Arc<dyn MailboxStore> = match ts_directory {
+        Some(path) => Arc::new(TsMailboxStore::open(path).unwrap()),
+        None => Arc::new(MemoryStore::default()),
+    };
     let push = Arc::new(RecordingPush::default());
     let mut cb = NodeCtx::new(
         idb.clone(),
@@ -281,6 +290,54 @@ impl Listen {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_files_drive_the_real_ack_and_listen_reports_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = start_with_mailbox(Some(dir.path())).await;
+    let pending = dir.path().join(format!("{}.json", n.user_key));
+    let inflight = dir.path().join(format!("{}.inflight.json", n.user_key));
+    let armor = enc(70, "replay from both TS files", &pubkey(&n.g, "user"));
+    let raw = serde_json::to_vec(&[&armor]).unwrap();
+    std::fs::write(&pending, &raw).unwrap();
+    std::fs::write(&inflight, &raw).unwrap();
+
+    let mut listen = Listen::connect(&n, 71).await;
+    assert_eq!(listen.next().await.unwrap()["data"], armor);
+    assert_eq!(std::fs::read(&pending).unwrap(), raw);
+    assert_eq!(std::fs::read(&inflight).unwrap(), raw);
+    drop(listen);
+    let ack = json!({
+        "command": "gossip_delivery_ack",
+        "walletAddress": n.g["wallets"]["client"]["address"],
+        "armorHash": armor_hash(&armor),
+        "timestamp": now()
+    });
+    let reply = post(n.a, &command(&n.g, "client", ack, 72)).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        json!({ "ok": true, "removed": true })
+    );
+    assert_eq!(std::fs::read(&pending).unwrap(), b"[]");
+    assert_eq!(std::fs::read(&inflight).unwrap(), b"[]");
+
+    std::fs::write(&inflight, b"malformed").unwrap();
+    let request = json!({
+        "command": "mailbox_listen",
+        "walletAddress": n.g["wallets"]["client"]["address"],
+        "streamKey": B64.encode([73u8; 32]),
+        "timestamp": now()
+    });
+    let mut conn = open(n.a, &command(&n.g, "client", request, 73)).await;
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(10), conn.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(response.contains(r#""error":"store_failed""#), "{response}");
+    assert_eq!(std::fs::read(&inflight).unwrap(), b"malformed");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -19,6 +19,7 @@ pub mod proto;
 pub mod quota;
 pub mod scrypt;
 pub mod server;
+pub mod service_ready;
 pub mod topup_policy;
 pub mod ts_setup;
 pub mod tx1559;

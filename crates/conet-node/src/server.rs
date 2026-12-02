@@ -170,7 +170,12 @@ async fn resolve_user_route(
     match lookup_user_routes(source, key_id, timeout).await? {
         Some(route) => {
             table.set_user_routes(key_id, route);
-            Ok(table.resolve(key_id))
+            // AddressPGP has a record, but the current node snapshot may not be
+            // able to turn its mailbox domain into a usable target.
+            Ok(match table.resolve(key_id) {
+                Resolved::NoRoute => Resolved::LookupUnavailable,
+                resolved => resolved,
+            })
         }
         None => {
             table.mark_unknown(key_id);
@@ -803,12 +808,31 @@ mod rpc_state_tests {
     }
 
     #[tokio::test]
-    async fn node_ctx_route_outcome_and_post_status_keep_three_states() {
+    async fn node_ctx_route_outcomes_distinguish_missing_from_unavailable() {
         let valid = context(Reply::Route);
         assert_eq!(
             valid
                 .resolve_with_timeout("user", Duration::from_secs(1))
                 .await,
+            Resolved::Remote("127.0.0.1:9100".parse().unwrap())
+        );
+
+        let local = context(Reply::Error);
+        local.routes.set_user_route("local-user", "self");
+        assert_eq!(local.resolve("local-user").await, Resolved::Local);
+
+        let unresolved = context(Reply::Route);
+        unresolved.routes.replace_nodes([]);
+        let outcome = unresolved.resolve("unmapped").await;
+        assert_eq!(outcome, Resolved::LookupUnavailable);
+        assert!(!unresolved.routes.recently_unknown("unmapped"));
+        let response = route_error_response(&outcome).unwrap();
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 503 Service Unavailable"));
+        unresolved
+            .routes
+            .replace_nodes([("node".into(), "127.0.0.1:9100".parse().unwrap())]);
+        assert_eq!(
+            unresolved.resolve("unmapped").await,
             Resolved::Remote("127.0.0.1:9100".parse().unwrap())
         );
 

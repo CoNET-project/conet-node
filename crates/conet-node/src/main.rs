@@ -2,6 +2,7 @@
 //!
 //! Production: `--signer-socket <path>`; keys stay in the `conet-signer` process.
 //! `--insecure-dev-keys` reads a TEST route key and wallet for local networks only.
+//! `--ts-mailbox-dir <absolute path>` uses the original TS mailbox and voice offer files.
 //!
 //! Routes: `--rpc <url>` reads the node table (GuardianNodesInfoV6, or NodeRegistryV2 with
 //! `--node-registry <addr> --node-lens <addr>`) and AddressPGP from chain;
@@ -19,6 +20,7 @@ use conet_node::chain::{AddressPgp, GuardianV6, NodeSource, Rpc, UserRoutes};
 use conet_node::push::{push_disabled_reasons, push_enabled, setting_is_set, BeamioApi, Push};
 use conet_node::route::{RouteTable, StaticRoutes};
 use conet_node::store::{DiskStore, MailboxStore, MemoryOffers, MemoryStore, OfferStore};
+use conet_node::ts_mailbox_store::TsMailboxStore;
 use conet_node::{mailbox::Mailbox, server, watcher};
 use si_core::{NodeNotices, RouteDecryptor, WalletSigner};
 use std::sync::Arc;
@@ -120,7 +122,7 @@ fn max_body_from(value: Option<&str>) -> Result<Option<usize>, String> {
 /// followed by another flag, empty, or blank), would otherwise fall back to a default, to a
 /// different route, key, storage or certificate source, or to a built-in address. The node
 /// refuses to start instead. Only the flag name is printed, never a value.
-const FAIL_CLOSED_FLAGS: [&str; 31] = [
+const FAIL_CLOSED_FLAGS: [&str; 32] = [
     "--ts-mailbox-digest",
     "--import-ts-mailbox",
     "--export-ts-mailbox",
@@ -130,6 +132,7 @@ const FAIL_CLOSED_FLAGS: [&str; 31] = [
     "--node-registry",
     "--node-lens",
     "--mailbox-db",
+    "--ts-mailbox-dir",
     "--mailbox-marker",
     "--mailbox-upgrade-record",
     "--node-ip-address",
@@ -319,6 +322,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(flag) = valueless_flag(argv()) {
         return Err(format!("{flag} is given without a value; refusing to start").into());
     }
+    let ts_mailbox_dir = arg("--ts-mailbox-dir");
+    let mailbox_db = arg("--mailbox-db");
+    if ts_mailbox_dir.is_some() && mailbox_db.is_some() {
+        return Err("--ts-mailbox-dir and --mailbox-db are mutually exclusive".into());
+    }
     // The one-shot mailbox migration steps of a cutover or a rollback (TS stopped, this node not running): counts only are printed.
     // The reconciliation views: only the number of keys, the number of messages and one SHA-256 over the sorted (key, armor hash) pairs are printed.
     if let Some(dir) = arg("--ts-mailbox-digest") {
@@ -369,22 +377,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let listen = arg("--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
     let (decryptor, wallet, notices, key_id, old_key_ids) = keys()?;
-    // One redb file holds the offline mailbox and the voice offer index.
-    let (store, offers): (Arc<dyn MailboxStore>, Arc<dyn OfferStore>) = match arg("--mailbox-db") {
-        Some(p) => {
+    let (store, offers): (Arc<dyn MailboxStore>, Arc<dyn OfferStore>) = match (
+        ts_mailbox_dir,
+        mailbox_db,
+    ) {
+        (Some(path), None) => {
+            let files = Arc::new(TsMailboxStore::open(std::path::Path::new(&path))?);
+            (files.clone(), files)
+        }
+        (None, Some(p)) => {
             // never creates one: `--prepare-mailbox-db` does that, once, on a new installation
             let d = Arc::new(DiskStore::open_installed(std::path::Path::new(&p))?);
             (d.clone(), d)
         }
-        None => {
+        (None, None) => {
             eprintln!(
-                "WARNING: no --mailbox-db; offline mail and voice offers are kept in memory only"
+                "WARNING: no --ts-mailbox-dir or --mailbox-db; offline mail and voice offers are kept in memory only"
             );
             (
                 Arc::new(MemoryStore::default()),
                 Arc::new(MemoryOffers::default()),
             )
         }
+        (Some(_), Some(_)) => unreachable!("checked before special modes"),
     };
 
     let mut source: Option<Arc<dyn NodeSource>> = None;
@@ -555,7 +570,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ACME mode (Q74): TLS-ALPN-01 on :443, DNS-01 through the DNS daemon on other ports (W42).
     if let Some(tls_listen) = arg("--tls-listen") {
         use conet_node::acme_dns::{self, choose_mode, AcmeMode, Dns01Opts};
-        use conet_node::tls::{node_domain, serve_tls, TlsSource};
+        use conet_node::tls::{node_domain, prepare_tls, TlsSource};
         let tls_port = tls_listen
             .parse::<std::net::SocketAddr>()
             .map_err(|_| "--tls-listen <ip:port>")?
@@ -607,8 +622,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
         let l = tokio::net::TcpListener::bind(&tls_listen).await?;
+        let tls_task = prepare_tls(l, ctx.clone(), src)?;
         tracing::info!(%tls_listen, "https listening");
-        tokio::spawn(serve_tls(l, ctx.clone(), src));
+        tokio::spawn(tls_task);
     }
     // WebRTC entry (W35): ICE-lite on one UDP port; browsers build the SDP from GET /webrtc
     // (or the published statement) and need no HTTPS.
@@ -642,6 +658,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(%listen, key_id = %ctx.key_id, "conet-node listening");
+    si_signer::service_ready::notify()?;
     server::serve(listener, ctx).await?;
     Ok(())
 }
@@ -732,7 +749,7 @@ mod arg_tests {
     use super::{arg_in, flag_in, mining_node_ip_from};
 
     /// Every flag `main` reads through `arg()`.
-    const FLAGS: [&str; 35] = [
+    const FLAGS: [&str; 36] = [
         "--acme-cache",
         "--acme-contact",
         "--acme-directory",
@@ -764,6 +781,7 @@ mod arg_tests {
         "--tls-domain",
         "--tls-key",
         "--tls-listen",
+        "--ts-mailbox-dir",
         "--ts-mailbox-digest",
         "--webrtc-cert",
         "--webrtc-listen",

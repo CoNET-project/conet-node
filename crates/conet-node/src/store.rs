@@ -50,6 +50,10 @@ pub trait MailboxStore: Send + Sync {
     }
     /// Everything not yet acknowledged, oldest first.
     fn pending(&self, user_key: &str) -> Vec<Stored>;
+    /// A failed read must not be treated as a successful empty mailbox.
+    fn pending_result(&self, user_key: &str) -> Result<Vec<Stored>, StorageFailed> {
+        Ok(self.pending(user_key))
+    }
     /// Delete by armor hash (client ACK). True when something was removed.
     fn remove_by_hash(&self, user_key: &str, hash: &str) -> bool;
     /// Same, but "the removal could not be carried out or decided" is `Err`, not "nothing to remove". Stores that cannot fail keep this default.
@@ -696,10 +700,14 @@ impl MailboxStore for DiskStore {
         }
     }
     fn pending(&self, user_key: &str) -> Vec<Stored> {
-        // every readable message; a failed read or an unreadable row was logged and counted by `rows`
+        self.pending_result(user_key).unwrap_or_default()
+    }
+    fn pending_result(&self, user_key: &str) -> Result<Vec<Stored>, StorageFailed> {
+        // Preserve the redb store's readable-row behavior. A failure to read the key
+        // at all is different from an individually damaged row.
         self.rows(&user_key.to_uppercase())
             .map(|(v, _)| v.into_iter().map(|(_, r)| r.item).collect())
-            .unwrap_or_default()
+            .map_err(|_| StorageFailed)
     }
     fn remove_by_hash(&self, user_key: &str, hash: &str) -> bool {
         self.remove_result(user_key, hash).unwrap_or(false)

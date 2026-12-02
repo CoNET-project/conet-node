@@ -10,20 +10,26 @@ package does not use them.
 | --- | --- |
 | `/usr/lib/conet-node/conet-node` | network process (mailbox, entry, forwarding); holds no keys |
 | `/usr/lib/conet-node/conet-signer` | key-holding process, the first-start tool and the import tool |
-| `/usr/lib/systemd/system/conet-node.service`, `conet-signer.service`, `conet-node-first-start.service` | units; installed disabled and not started |
+| `/usr/lib/systemd/system/conet-node.service`, `conet-signer.service`, `conet-node-first-start.service` | `conet-node.service` is the operator unit. The signer and first-start units are static dependencies. |
 | `/usr/lib/sysusers.d/conet-node.conf` | accounts `conet-signer` (uid 61050) and `conet-node` (uid 61051) |
 | `/usr/lib/tmpfiles.d/conet-node.conf` | `/var/lib/conet-signer` (0700), `/etc/conet-node` (0755), `/etc/credstore.encrypted` (0700, empty) |
 | `/usr/share/doc/conet-node/` | this file, `examples/node.env`, `examples/signer.env`, `examples/init.json`, `copyright` |
 
-The maintainer script (`postinst`) only runs `systemd-sysusers` and `systemd-tmpfiles --create` for
-the two files above. It never starts, stops, enables, restarts or reloads a service. The package
-writes no file under `/etc` (it only creates the empty `/etc/credstore.encrypted` directory); the
+The maintainer script (`postinst`) runs `systemd-sysusers` and `systemd-tmpfiles --create`. On
+upgrade it removes the two legacy `multi-user.target.wants` symlinks only when they target the
+packaged internal units and preserves the legacy Redb command's upgrade record. It does not contact
+the service manager. The package creates no configuration file under `/etc`; the
 operator creates `/etc/conet-node/node.env`, `/etc/conet-node/signer.env` and, optionally,
 `/etc/conet-node/init.json`. A missing `node.env` or `signer.env` stops the unit (no `-` prefix);
 `node.env` may be empty when `init.json` carries the values. Removing or purging the package keeps
 `/var/lib/conet-signer` and `/var/lib/conet-node`.
 
 ## Install and first start (no prompts anywhere)
+
+For a host with a TS installation, complete the deployment CLI procedure below before starting the
+APT service. On a fresh host, provision the empty mailbox directory `/home/peter/.data` owned by
+`conet-node:conet-node` (61051:61051) with mode 0700 after package installation. Keep an existing
+mailbox in place with its original ownership.
 
 ```sh
 apt-get install conet-node
@@ -33,6 +39,20 @@ install -m 0644 /usr/share/doc/conet-node/examples/init.json /etc/conet-node/ini
 systemctl daemon-reload
 systemctl enable --now conet-node          # pulls in conet-signer and conet-node-first-start
 journalctl -u conet-node-first-start -b    # the report: source, wallet, keyId (public values only)
+```
+
+Use `conet-node.service` for starts, stops, restarts and boot enablement. systemd treats a start of
+an already running unit as success using the same invocation. Direct starts of the internal units
+are refused. A static unit has no boot enablement instructions even if a particular systemctl
+version reports a successful but ineffective `enable` command.
+
+systemd waits for first-start to succeed, then for the signer to open its credentials and bind its
+permissioned Unix socket, and finally for the node to bind all configured listeners. Check the
+unit results and their journals to distinguish each stage:
+
+```sh
+systemctl show -p ActiveState -p SubState -p Result conet-node-first-start.service conet-signer.service conet-node.service
+journalctl -b -u conet-node-first-start.service -u conet-signer.service -u conet-node.service
 ```
 
 Nothing in this path reads a terminal. `conet-node-first-start.service` is a one-shot unit with
@@ -117,8 +137,9 @@ keystore appears, no copy or rename fallback is tried.
 
 ## Upgrade
 
-`apt-get install conet-node` (or `apt-get upgrade`) replaces the binaries and units; it does not
-start, stop or restart anything. Restart the units yourself when it suits you. On the next start
+`apt-get install conet-node` (or `apt-get upgrade`) replaces the binaries and units. After
+installation run `systemctl daemon-reload`, then use `systemctl restart conet-node.service` at the
+approved time. On the next start
 `conet-node-first-start.service` finds the existing keystore, takes the light path and the node keeps
 its identity. Nodes that only have `node.env` start with the same flags as before. Check:
 
@@ -156,7 +177,7 @@ exists; the copy vanishes when the unit ends, and `LimitCORE=0` keeps a crash fr
 The manual way still works and uses the same code: as root, make the KEK
 (`systemd-creds encrypt --name=conet-node-kek - /etc/credstore.encrypted/conet-node-kek` fed from 32
 random bytes on stdin) and run `conet-signer import-ts-setup` under `systemd-run` with
-`LoadCredential=nodesetup:<path>`; then `systemctl enable --now conet-signer conet-node`.
+`LoadCredential=nodesetup:<path>`; then `systemctl enable --now conet-node.service`.
 
 `signer.env` sets `CONET_NODE_REGISTRY=0x000…000`. This is a placeholder for the chat pilot (the
 signer needs an address for its EIP-712 domain; NodeRegistryV2 is not deployed, the pilot requests
@@ -164,25 +185,13 @@ no statement, and `BindNode` stays refused; with the all-zero value the signer a
 NodeRegistryV2 is deployed. The signer was tested to start and serve chat with the all-zero value
 (`the_all_zero_verifying_contract_placeholder_starts_and_serves_chat`).
 
-## Mailbox database
+## Offline mailbox files
 
-The node opens `/var/lib/conet-node/mailbox.redb` and never creates it. With a missing, empty or
-damaged file, or a wrong `--mailbox-db` path, it exits with an error before it listens, and leaves
-the files as they are. `--export-ts-mailbox` refuses in the same way. The unit's `ExecStartPre`
-(`--prepare-mailbox-db`) creates the database once on a new installation and writes the marker
-`/var/lib/conet-node/mailbox.installed`. It refuses to create one when the marker exists, or when
-`/var/lib/conet-node-install/upgraded` exists (the package writes that when it is configured over an
-earlier version). A database from an earlier version is kept and gets the marker.
-
-When it refuses: do not delete the marker or the record to make the node start. First find the
-database (wrong path, unmounted disk, restore). Creating a new, empty one means the messages
-accepted before are gone for their owners; that is an operator decision with its own record.
-Removing both the marker and the record is how that decision is carried out. If the whole state
-directory is lost and no earlier version was ever upgraded here, the step cannot tell this host
-from a new one.
-
-The health line reports `mailbox_damaged=<rows>` and `mailbox_read_errors=<n>`. A damaged row is
-kept as it is; the other messages of the same mailbox are still delivered.
+The unit exposes only the original `/home/peter/.data` as `/run/conet-node/ts-mailbox` in the
+network process namespace. It uses `--ts-mailbox-dir` to read and write the same `<KEYID>.json`
+and `<KEYID>.inflight.json` files. The user HOME stays protected. Missing or incompatible mailbox
+metadata stops startup. The package does not prepare a Redb mailbox or import, migrate or remove
+legacy files. The explicit legacy Redb tools retain their own recovery requirements.
 
 ## Evidence log
 
@@ -219,10 +228,36 @@ first issuance happens at the first start, and a restart reuses the cache in `/v
 
 ## Taking over from a CoNET-SI (TS) node
 
-Stop and disable `conet.service` first (port 80 and 443 must be free). The TS program and
-`nodeSetup.json` stay where they are as rollback material. Rollback: stop and disable
-`conet-node.service`, `conet-signer.service` and `conet-node-first-start.service`, then enable and
-start `conet.service`.
+Run the deployment CLI from the approved source checkout on the target Linux host. Use the
+registered, dedicated APT `.list` or `.sources` entry with its root-managed `Signed-By` keyring
+and the exact approved package version.
+
+```sh
+sudo python3 scripts/deploy_apt.py prepare --operator peter \
+  --source /etc/apt/sources.list.d/conet-node.sources --version "$APPROVED_CONET_NODE_VERSION"
+sudo python3 scripts/deploy_apt.py reboot
+# After a normal reboot, from the same checkout on the same host:
+sudo python3 scripts/deploy_apt.py install
+```
+
+`prepare` uses ordinary SIGTERM and checks the stopped TS unit and its cgroup before and after
+disabling it. The normal-stop override is under `/run` and expires at reboot. The CLI runs
+`~/.sh/upgrade.sh` as the selected operations account and writes an upgrade-success receipt only
+when the script returns zero on the same boot. A disconnect or a script that reboots before it
+returns does not establish that receipt. `reboot` schedules the normal reboot one minute ahead.
+`install` requires a changed boot ID, the successful upgrade receipt and a second inactive,
+disabled and empty TS check. It authenticates the exact source afresh in task-specific APT lists
+and cache, installs the requested version and checks `dpkg-query`. The identity inputs, existing
+mailbox and TS tree stay at their original locations.
+
+If the existing mailbox uses the TS UID/GID, `install` stages a dedicated, static systemd mount
+unit `run-conet_node_mailbox-.data.mount` and a narrow
+`conet-node.service.d/50-ts-mailbox-idmap.conf` drop-in. It takes the original UID and GID from
+the directory metadata and maps them separately to 61051:61051. The CLI checks that the mapped
+view has the same device and inode as the original, checks the mapped file metadata, and aborts if
+the kernel, file system or mount utility cannot provide that view. It does not replace a different
+existing unit or drop-in. Installation may leave the dedicated mount active, but operator startup
+of `conet-node.service` is a separate step.
 
 ## Known gap (S7): test-only flags are still in the binaries
 
