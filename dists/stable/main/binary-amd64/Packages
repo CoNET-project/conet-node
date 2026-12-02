@@ -1,4 +1,22 @@
 Package: conet-node
+Version: 0.0.1+git20261202211436.09aced1b-1
+Architecture: amd64
+Section: net
+Priority: optional
+Maintainer: CoNET Project <info@conet.network>
+Installed-Size: 26049
+Depends: libc6 (>= 2.43-2ubuntu2.3), libgcc-s1 (>= 16-20260322-1ubuntu1), systemd (>= 255)
+Homepage: https://conet.network/
+Description: CoNET node (Rust)
+ Entry, forwarding and mailbox node for CoNET chat, with its key-holding signer process.
+ Ships the binaries, systemd units, sysusers and tmpfiles snippets and
+ example environment files. Only conet-node.service has boot enablement instructions.
+ The maintainer script does not invoke the service manager.
+Filename: pool/main/c/conet-node/conet-node_0.0.1+git20261202211436.09aced1b-1_amd64.deb
+Size: 7575292
+SHA256: e29a6c14454c4e06f7d6c44f51af796a83b8de3e4f0896fdf0a3c08cc7f2fe6d
+
+Package: conet-node
 Version: 0.0.1+git20261128175135.3521b277-1
 Architecture: amd64
 Section: net
