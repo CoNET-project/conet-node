@@ -14,6 +14,24 @@ spec.loader.exec_module(host)
 
 
 class PlanTests(unittest.TestCase):
+    def test_resolute_empty_install_annotation_preserves_strict_actions(self):
+        action = (
+            "Inst bsdextrautils [2.41.3-3ubuntu2.2] "
+            "(2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, "
+            "Ubuntu:26.04/resolute-security [amd64])"
+        )
+        summary = "\n1 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.\n"
+        installed = {("bsdextrautils", "amd64"): "2.41.3-3ubuntu2.2"}
+        expected = {("bsdextrautils", "amd64"): ("2.41.3-3ubuntu2.2", "2.41.3-3ubuntu2.4")}
+        with patch.object(host, "run") as version_compare:
+            self.assertEqual(host.simulation(action + " []" + summary, installed), expected)
+        version_compare.assert_called_once_with((
+            "/usr/bin/dpkg", "--compare-versions", "2.41.3-3ubuntu2.2", "lt", "2.41.3-3ubuntu2.4",
+        ))
+        for suffix in (" [libc6]", " [] []", " unexpected"):
+            with self.subTest(suffix=suffix), self.assertRaises(host.UpgradeError):
+                host.simulation(action + suffix + summary, installed)
+
     def test_phase_deferred_is_separate_from_exact_install(self):
         live = {("tzdata", "all"): "2026e-1", ("other", "amd64"): "1"}
         output = ("Inst tzdata [2026e-1] (2026f-1 Ubuntu:26.04/resolute-updates [all])\n"

@@ -104,7 +104,8 @@ def simulation(output, installed):
             raise UpgradeError("APT proposed removing a package")
         if not line.startswith("Inst "):
             continue
-        match = INSTALL.fullmatch(line)
+        # APT can append an empty diagnostic after the package description.
+        match = INSTALL.fullmatch(line.removesuffix(" []"))
         if not match:
             raise UpgradeError("APT proposed an addition or an unrecognized operation")
         package, before, after, arch = match.groups()
