@@ -1,0 +1,335 @@
+#!/usr/bin/python3 -I
+"""Apply the current Ubuntu Resolute upgrade without changing the CoNET packages."""
+
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+HELPER = Path("/usr/local/libexec/conet-ubuntu-26.04-upgrade")
+KEYRING = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+STATE = Path("/var/lib/conet-ubuntu-26.04-upgrade")
+BOOT = Path("/proc/sys/kernel/random/boot_id")
+UNITS = ("conet.service", "conet-node.service", "conet-signer.service", "conet-node-first-start.service")
+INSTALL = re.compile(r"Inst ([a-z0-9][a-z0-9.+-]*)(?::amd64)? \[([^\s\]]+)\] \((\S+) .*\[(amd64|all)\]\)")
+SUMMARY = re.compile(r"(\d+) upgraded, (\d+) newly installed, (\d+) to remove")
+NEW_SUMMARY = re.compile(r"Upgrading: (\d+), Installing: (\d+), Removing: (\d+)")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+       "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"}
+
+
+class UpgradeError(Exception):
+    pass
+
+
+def run(args, env=ENV, log=None):
+    result = subprocess.run(args, text=True, stdin=subprocess.DEVNULL, capture_output=True, env=env)
+    if log is not None:
+        log.write_text(f"rc={result.returncode}\n{result.stdout}{result.stderr}")
+    result.check_returncode()
+    return result.stdout
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def require_managed_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise UpgradeError(f"file is not managed by root: {path}")
+
+
+def installed_packages():
+    data = run(("/usr/bin/dpkg-query", "-W", "-f=${Package}\t${Architecture}\t${Version}\t${Status}\n"))
+    versions = {}
+    for row in data.splitlines():
+        package, arch, version, status = row.split("\t")
+        if status in ("install ok installed", "hold ok installed"):
+            versions[package, arch] = version
+    return versions
+
+
+def installed_digest(installed):
+    rows = [[name, arch, version] for (name, arch), version in sorted(installed.items())]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def audit():
+    if run(("/usr/bin/dpkg", "--audit")).strip():
+        raise UpgradeError("dpkg has pending or incomplete packages")
+
+
+def unit_state():
+    fields = "Id,LoadState,ActiveState,SubState,UnitFileState,MainPID,ControlPID,Job,InvocationID"
+    return run(("/usr/bin/systemctl", "show", "--all", "--no-pager", f"--property={fields}", *UNITS))
+
+
+def require_cutover_idle(output):
+    units = {}
+    for block in output.strip().split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines())
+        units[fields["Id"]] = fields
+    if units.keys() != set(UNITS):
+        raise UpgradeError("CoNET systemd readback is incomplete")
+    for name, fields in units.items():
+        if any(fields.get(key) != value for key, value in {
+            "ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlPID": "0", "Job": "",
+        }.items()):
+            raise UpgradeError(f"{name} is not idle")
+        unit_file = (fields.get("LoadState"), fields.get("UnitFileState"))
+        allowed = {("loaded", "disabled")}
+        if name != "conet.service":
+            allowed |= {("loaded", "static"), ("not-found", "")}
+        if unit_file not in allowed:
+            raise UpgradeError(f"{name} is enabled or cannot be verified")
+
+
+def simulation(output, installed):
+    updates = {}
+    for line in output.splitlines():
+        if line.startswith(("Remv ", "Purg ")):
+            raise UpgradeError("APT proposed removing a package")
+        if not line.startswith("Inst "):
+            continue
+        match = INSTALL.fullmatch(line)
+        if not match:
+            raise UpgradeError("APT proposed an addition or an unrecognized operation")
+        package, before, after, arch = match.groups()
+        entry = (package, arch)
+        if package == "conet-node" or entry in updates or installed.get(entry) != before:
+            raise UpgradeError("APT proposed CoNET or an unrecognized installed package")
+        run(("/usr/bin/dpkg", "--compare-versions", before, "lt", after))
+        updates[entry] = (before, after)
+    summary = SUMMARY.search(output) or NEW_SUMMARY.search(output)
+    if not summary or tuple(map(int, summary.groups())) != (len(updates), 0, 0):
+        raise UpgradeError("APT action counts were not confined to the upgrades")
+    return updates
+
+
+def archive_plan(updates, output):
+    hashes = {}
+    for paragraph in output.split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in paragraph.splitlines()
+                      if line.startswith(("Package: ", "Architecture: ", "Version: ", "SHA256: ")))
+        key = (fields.get("Package"), fields.get("Architecture"))
+        if key not in updates or fields.get("Version") != updates[key][1]:
+            continue
+        sha = fields.get("SHA256", "")
+        if not re.fullmatch("[0-9a-f]{64}", sha) or (key in hashes and hashes[key] != sha):
+            raise UpgradeError("APT archive checksum is missing or ambiguous")
+        hashes[key] = sha
+    if hashes.keys() != updates.keys():
+        raise UpgradeError("the signed Ubuntu index did not identify every archive")
+    return [{"package": name, "arch": arch, "old": old, "new": new, "sha256": hashes[name, arch]}
+            for (name, arch), (old, new) in sorted(updates.items())]
+
+
+def verify_transaction(manifest, file_names):
+    plan = json.loads(manifest.read_text())
+    expected = {(item["package"], item["arch"]): item for item in plan["packages"]}
+    current = installed_packages()
+    audit()
+    if installed_digest(current) != plan["installed_sha256"]:
+        raise UpgradeError("installed package state changed since the planned simulation")
+    seen = set()
+    for name in file_names:
+        path = Path(name)
+        if path.parent != manifest.parent / "archives":
+            raise UpgradeError("APT archive is outside the transaction directory")
+        require_managed_file(path)
+        fields = run(("/usr/bin/dpkg-deb", "-f", str(path), "Package", "Architecture", "Version"))
+        metadata = dict(line.split(": ", 1) for line in fields.splitlines())
+        key = (metadata["Package"], metadata["Architecture"])
+        item = expected.get(key)
+        if not item or key in seen or current.get(key) != item["old"]:
+            raise UpgradeError("APT archive or installed version differs from the exact plan")
+        if metadata["Version"] != item["new"] or digest(path) != item["sha256"]:
+            raise UpgradeError("APT archive version or SHA256 changed")
+        seen.add(key)
+    if seen != expected.keys():
+        raise UpgradeError("APT supplied an incomplete archive set")
+    with (manifest.parent / "checked").open("x") as marker:
+        marker.write(digest(manifest) + "\n")
+
+
+def apt_environment(scratch, sources):
+    scratch.chmod(0o755)
+    for name in ("lists", "archives", "empty"):
+        (scratch / name).mkdir(mode=0o755)
+    (scratch / "empty/main").touch()
+    (scratch / "sources.list").write_text(sources)
+    config = scratch / "apt.conf"
+    config.write_text(f"""Dir::Etc::Parts "{scratch}/empty";
+Dir::Etc::Main "{scratch}/empty/main";
+Dir::Etc::SourceList "{scratch}/sources.list";
+Dir::Etc::SourceParts "{scratch}/empty";
+Dir::State::Lists "{scratch}/lists";
+Dir::Cache::Archives "{scratch}/archives";
+Dir::Cache::PkgCache "";
+Dir::Cache::SrcPkgCache "";
+APT::Update::Error-Mode "any";
+APT::Get::Upgrade-Allow-New "false";
+APT::Get::AllowUnauthenticated "false";
+Acquire::AllowInsecureRepositories "false";
+Acquire::AllowDowngradeToInsecureRepositories "false";
+DPkg::Lock::Timeout "0";
+""")
+    return dict(ENV, APT_CONFIG=str(config))
+
+
+def exact_plan(evidence, env, apt, updates, installed):
+    if not updates:
+        return []
+    selectors = [f"{name}:amd64" for name, _ in sorted(updates)]
+    versions = [f"{name}:amd64={versions[1]}" for (name, _), versions in sorted(updates.items())]
+    check = run((*apt, "--simulate", "--only-upgrade", "install", *versions), env, evidence / "simulate-exact.txt")
+    if simulation(check, installed) != updates:
+        raise UpgradeError("native and exact APT simulations select different packages")
+    records = run(("/usr/bin/apt-cache", "show", *selectors), env)
+    return archive_plan(updates, records)
+
+
+def apply_plan(scratch, evidence, env, apt, proposal):
+    plan = json.dumps(proposal, indent=2) + "\n"
+    manifest = scratch / "plan.json"
+    manifest.write_text(plan)
+    preinstall = f"{HELPER} --check {manifest}"
+    run((*apt, "--yes", "-o", f"DPkg::Pre-Install-Pkgs::={preinstall}", "upgrade"), env, evidence / "apply.txt")
+    if (scratch / "checked").read_text().strip() != digest(manifest):
+        raise UpgradeError("APT did not record the exact transaction check")
+
+
+def verify_no_change(installed):
+    with open("/var/lib/dpkg/lock-frontend", "r+") as frontend, open("/var/lib/dpkg/lock", "r+") as dpkg:
+        fcntl.lockf(frontend, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(dpkg, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        audit()
+        if installed_packages() != installed:
+            raise UpgradeError("installed packages changed during the zero-upgrade check")
+
+
+def upgrade(scratch, evidence, sources, sealed_plan, plan_only):
+    start = datetime.now(timezone.utc)
+    env = apt_environment(scratch, sources)
+    apt = ("/usr/bin/apt-get", "--no-remove", "--no-install-recommends")
+    config = run(("/usr/bin/apt-config", "dump"), env, evidence / "apt-config.txt")
+    if re.search(r"^(?:DPkg::(?:Pre-Invoke|Post-Invoke|Pre-Install-Pkgs)|APT::Update::(?:Pre-Invoke|Post-Invoke))", config, re.M | re.I):
+        raise UpgradeError("APT loaded an out-of-scope host hook")
+    before_boot = BOOT.read_text().strip()
+    (evidence / "before-boot").write_text(before_boot + "\n")
+    before_units = unit_state()
+    (evidence / "units-before.txt").write_text(before_units)
+    if not plan_only:
+        require_cutover_idle(before_units)
+    audit()
+    run((*apt, "update"), env, evidence / "update.txt")
+    run((*apt, "check"), env, evidence / "apt-check.txt")
+    run(("/usr/bin/apt-mark", "showhold"), env, evidence / "holds.txt")
+    before_auto = run(("/usr/bin/apt-mark", "showauto"), env)
+    before = installed_packages()
+    output = run((*apt, "--simulate", "upgrade"), env, evidence / "simulate-upgrade.txt")
+    updates = simulation(output, before)
+    packages = exact_plan(evidence, env, apt, updates, before)
+    proposal = {"boot_id": before_boot, "packages": packages, "repository": sources,
+                "installed_sha256": installed_digest(before)}
+    (evidence / "packages.json").write_text(json.dumps(packages, indent=2) + "\n")
+    if plan_only:
+        if BOOT.read_text().strip() != before_boot or unit_state() != before_units:
+            raise UpgradeError("boot or CoNET systemd state changed during planning")
+        pending = sealed_plan.with_suffix(".tmp")
+        pending.write_text(json.dumps(proposal) + "\n")
+        pending.replace(sealed_plan)
+        (evidence / "success").write_text(f"PLAN rc=0 upgrades={len(packages)} boot_id={before_boot}\n")
+        print(f"PLAN rc=0 upgrades={len(packages)} evidence={evidence}", flush=True)
+        return
+    if json.loads(sealed_plan.read_text()) != proposal:
+        raise UpgradeError("the current signed Ubuntu transaction differs from the same-boot plan")
+    require_cutover_idle(unit_state())
+    if updates:
+        apply_plan(scratch, evidence, env, apt, proposal)
+    else:
+        verify_no_change(before)
+    expected = before | {key: versions[1] for key, versions in updates.items()}
+    audit()
+    if installed_packages() != expected:
+        raise UpgradeError("installed state differs from the exact APT plan")
+    if set(run(("/usr/bin/apt-mark", "showauto"), env).splitlines()) != set(before_auto.splitlines()):
+        raise UpgradeError("APT automatic/manual package markings changed")
+    after_boot = BOOT.read_text().strip()
+    after_units = unit_state()
+    (evidence / "units-after.txt").write_text(after_units)
+    (evidence / "after-boot").write_text(after_boot + "\n")
+    journal_units = [f"--unit={unit}" for unit in UNITS]
+    run(("/usr/bin/journalctl", "--boot", "--no-pager", f"--since=@{int(start.timestamp())}", *journal_units),
+        log=evidence / "units-journal.txt")
+    if before_boot != after_boot or before_units != after_units:
+        raise UpgradeError("boot or CoNET systemd state changed during OS upgrade")
+    result = "APPLIED" if updates else "ALREADY_CURRENT"
+    (evidence / "success").write_text(f"{result} rc=0 updated={len(updates)} boot_id={after_boot}\n")
+    print(f"{result} rc=0 updated={len(updates)} evidence={evidence}", flush=True)
+
+
+def main(args):
+    if os.geteuid() != 0 or sys.platform != "linux":
+        raise UpgradeError("this helper must run as root on Ubuntu")
+    for ancestor in HELPER.parents:
+        info = ancestor.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise UpgradeError(f"root helper directory is not protected: {ancestor}")
+    require_managed_file(HELPER)
+    if len(args) == 2 and args[0] == "--check":
+        manifest = Path(args[1])
+        require_managed_file(manifest)
+        verify_transaction(manifest, sys.stdin.read().splitlines())
+        return
+    if args not in ([], ["--plan"]):
+        raise UpgradeError("unexpected arguments")
+    release = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
+    if release.get("ID", "").strip('"') != "ubuntu" or release.get("VERSION_CODENAME", "").strip('"') != "resolute":
+        raise UpgradeError("only Ubuntu Resolute is in scope")
+    if run(("/usr/bin/dpkg", "--print-architecture")).strip() != "amd64":
+        raise UpgradeError("only native amd64 is in scope")
+    require_managed_file(KEYRING)
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    info = STATE.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise UpgradeError("upgrade evidence directory is not private and root-owned")
+    approved = (("archive.ubuntu.com", "resolute"), ("archive.ubuntu.com", "resolute-updates"),
+                ("security.ubuntu.com", "resolute-security"))
+    sources = "".join(f"deb [arch=amd64 signed-by={KEYRING}] http://{host}/ubuntu/ {suite} main restricted universe multiverse\n"
+                      for host, suite in approved)
+    with (STATE / "lock").open("a") as lock, tempfile.TemporaryDirectory(prefix="conet-os-", dir="/var/tmp") as tmp:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        evidence = Path(tempfile.mkdtemp(prefix="receipt-", dir=STATE))
+        (evidence / "sources.list").write_text(sources)
+        started = datetime.now(timezone.utc).isoformat()
+        (evidence / "identity").write_text(f"utc={started}\nhelper_sha256={digest(HELPER)}\nkeyring_sha256={digest(KEYRING)}\n")
+        try:
+            upgrade(Path(tmp), evidence, sources, STATE / "plan.json", args == ["--plan"])
+        except (UpgradeError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            (evidence / "failure").write_text(str(exc) + "\n")
+            raise
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except subprocess.CalledProcessError as exc:
+        print(f"{Path(exc.cmd[0]).name} rc={exc.returncode}", file=sys.stderr)
+        sys.exit(exc.returncode if exc.returncode > 0 else 1)
+    except (UpgradeError, OSError, ValueError, KeyError) as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
