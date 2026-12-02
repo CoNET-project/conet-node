@@ -314,6 +314,37 @@ impl RouteTable {
             .unwrap_or(false)
     }
 
+    /// A cached route whose known targets explicitly disallow mailboxes. An
+    /// unlisted domain leaves the target's status unknown.
+    pub(crate) fn mailboxes_disabled(&self, key: &str) -> bool {
+        let route = self
+            .users
+            .read()
+            .expect("route lock")
+            .get(&key.to_uppercase())
+            .cloned();
+        let Some((route, at)) = route else {
+            return false;
+        };
+        at.elapsed() < self.user_ttl
+            && !route.primary.is_empty()
+            && route
+                .primary
+                .iter()
+                .chain(route.secondary.iter())
+                .all(|node| {
+                    if self.is_own(node) {
+                        !*self.own_mailbox.read().expect("route lock")
+                    } else {
+                        self.nodes
+                            .read()
+                            .expect("route lock")
+                            .get(node)
+                            .is_some_and(|entry| !entry.mailbox)
+                    }
+                })
+    }
+
     pub fn node_count(&self) -> usize {
         self.nodes.read().expect("route lock").len()
     }

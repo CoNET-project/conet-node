@@ -127,7 +127,11 @@ impl NodeCtx {
             return r;
         }
         let Some(ur) = &self.user_routes else {
-            return r;
+            return if self.routes.mailboxes_disabled(key_id) {
+                Resolved::NoRoute
+            } else {
+                Resolved::LookupUnavailable
+            };
         };
         match resolve_user_route(&self.routes, ur.as_ref(), key_id, timeout).await {
             Ok(route) => route,
@@ -836,7 +840,7 @@ mod rpc_state_tests {
             Resolved::Remote("127.0.0.1:9100".parse().unwrap())
         );
 
-        let missing = context(Reply::Missing);
+        let mut missing = context(Reply::Missing);
         assert_eq!(
             missing
                 .resolve_with_timeout("absent", Duration::from_secs(1))
@@ -846,6 +850,31 @@ mod rpc_state_tests {
         assert!(missing.routes.recently_unknown("absent"));
         let missing_response = route_error_response(&Resolved::NoRoute).unwrap();
         assert!(String::from_utf8_lossy(&missing_response).starts_with("HTTP/1.1 200 OK"));
+
+        missing.user_routes = None;
+        assert_eq!(missing.resolve("absent").await, Resolved::NoRoute);
+        missing.routes.set_user_route("local-user", "self");
+        assert_eq!(missing.resolve("local-user").await, Resolved::Local);
+        assert_eq!(
+            missing.resolve("not-checked").await,
+            Resolved::LookupUnavailable
+        );
+        assert!(!missing.routes.recently_unknown("not-checked"));
+        missing.routes.set_user_route("unlisted", "unlisted-domain");
+        assert_eq!(
+            missing.resolve("unlisted").await,
+            Resolved::LookupUnavailable
+        );
+        missing.routes.replace_node_entries(
+            [(
+                "disabled-node".into(),
+                "127.0.0.1:9100".parse().unwrap(),
+                false,
+            )],
+            false,
+        );
+        missing.routes.set_user_route("disabled", "disabled-node");
+        assert_eq!(missing.resolve("disabled").await, Resolved::NoRoute);
 
         for source in [Reply::Error, Reply::Wait] {
             let ctx = context(source);

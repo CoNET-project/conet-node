@@ -246,8 +246,11 @@ disabling it. The normal-stop override is under `/run` and expires at reboot. Th
 when the script returns zero on the same boot. A disconnect or a script that reboots before it
 returns does not establish that receipt. `reboot` schedules the normal reboot one minute ahead.
 `install` requires a changed boot ID, the successful upgrade receipt and a second inactive,
-disabled and empty TS check. It authenticates the exact source afresh in task-specific APT lists
-and cache, installs the requested version and checks `dpkg-query`. The identity inputs, existing
+disabled and empty TS check. Before a TS stop, a reboot request or APT installation, the CLI
+also verifies that the three Rust units are absent or inactive, unused and disabled or static.
+If an existing Rust unit is running or enabled, the CLI reports the unit and stops.
+`install` authenticates the exact source afresh in task-specific APT lists and cache, installs
+the requested version and checks `dpkg-query`. The identity inputs, existing
 mailbox and TS tree stay at their original locations.
 
 If the existing mailbox uses the TS UID/GID, `install` stages a dedicated, static systemd mount

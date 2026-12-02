@@ -29,6 +29,7 @@ class Deployment(unittest.TestCase):
         self.args = argparse.Namespace(operator="qa", source=Path("/etc/apt/sources.list.d/qa.sources"), version=VERSION)
         self.proc = enter(patch.object(deploy, "run"))
         self.retired = enter(patch.object(deploy, "require_retired"))
+        self.rust_idle = enter(patch.object(deploy, "require_rust_idle"))
         self.boot = enter(patch.object(deploy, "boot_id", return_value=BOOT_A))
         self.stop = enter(patch.object(deploy, "stop_ts", return_value=GROUP))
         enter(patch.object(deploy, "source_digest", return_value=["index", "key"]))
@@ -93,6 +94,79 @@ class Deployment(unittest.TestCase):
         with self.assertRaises(deploy.DeploymentError):
             deploy.install(self.path, self.receipt())
         self.assertEqual(self.proc.call_count, 2)
+
+    def test_existing_rust_blocks_before_stopping_ts(self):
+        self.rust_idle.side_effect = deploy.DeploymentError("Rust enabled")
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.prepare(self.args, self.path)
+        self.stop.assert_not_called()
+        self.proc.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_existing_rust_blocks_reboot(self):
+        deploy.prepare(self.args, self.path)
+        self.rust_idle.side_effect = deploy.DeploymentError("Rust enabled")
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.reboot(self.path, self.receipt())
+        self.assertEqual(self.proc.call_count, 1)
+        self.assertEqual(self.receipt()["stage"], "upgraded")
+
+    def test_existing_rust_blocks_before_apt(self):
+        deploy.prepare(self.args, self.path)
+        deploy.reboot(self.path, self.receipt())
+        self.boot.return_value = BOOT_B
+        self.rust_idle.side_effect = deploy.DeploymentError("Rust enabled")
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.install(self.path, self.receipt())
+        self.assertEqual(self.proc.call_count, 2)
+        self.wire.assert_not_called()
+
+
+class RustIdle(unittest.TestCase):
+    def setUp(self):
+        self.units = {
+            unit: dict(Id=unit, LoadState="loaded", ActiveState="inactive", SubState="dead",
+                       UnitFileState="static", Job="", MainPID="0", ControlPID="0")
+            for unit in deploy.RUST_UNITS
+        }
+        self.node, self.signer, self.first_start = self.units.values()
+        self.node["UnitFileState"] = "disabled"
+
+    def readback(self):
+        output = "\n\n".join("\n".join(f"{key}={value}" for key, value in unit.items()) for unit in self.units.values())
+        return patch.object(deploy, "run", return_value=output + "\n")
+
+    def test_accepts_disabled_static_and_explicitly_missing(self):
+        self.first_start.update(LoadState="not-found", UnitFileState="")
+        with self.readback() as runner:
+            deploy.require_rust_idle()
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[-3:], deploy.RUST_UNITS)
+
+    def test_rejects_running_rust_and_queued_jobs_in_any_unit(self):
+        for unit in self.units.values():
+            for changed in (dict(ActiveState="active", SubState="running", MainPID="123"), dict(Job="7")):
+                with self.subTest(unit=unit["Id"], state=changed):
+                    original = unit.copy()
+                    unit.update(changed)
+                    with self.readback(), self.assertRaises(deploy.DeploymentError):
+                        deploy.require_rust_idle()
+                    unit.update(original)
+
+    def test_rejects_auto_enablement_and_unknown_state(self):
+        for enablement in ("enabled", "enabled-runtime", "unknown"):
+            with self.subTest(enablement=enablement):
+                self.signer["UnitFileState"] = enablement
+                with self.readback(), self.assertRaises(deploy.DeploymentError):
+                    deploy.require_rust_idle()
+        self.signer["UnitFileState"] = "static"
+        del self.first_start["Job"]
+        with self.readback(), self.assertRaises(deploy.DeploymentError):
+            deploy.require_rust_idle()
+        self.first_start["Job"] = ""
+        del self.units[deploy.RUST_UNITS[1]]
+        with self.readback(), self.assertRaises(deploy.DeploymentError):
+            deploy.require_rust_idle()
 
 
 class NoForceStop(unittest.TestCase):

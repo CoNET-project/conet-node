@@ -173,12 +173,13 @@ async fn onion_peeled_at_a_then_delivered_at_b() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unknown_user_gets_no_route() {
+async fn unknown_user_without_chain_source_gets_unavailable() {
     let n = start().await;
     let armor = enc(6, "x", &pubkey(&n.golden, "user"));
     let resp = post(n.c, &armor, &[]).await;
+    assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
     assert!(
-        resp.ends_with(r#"{"ok":false,"error":"no_route"}"#),
+        resp.ends_with(r#"{"ok":false,"error":"route_lookup_unavailable"}"#),
         "{resp}"
     );
 }

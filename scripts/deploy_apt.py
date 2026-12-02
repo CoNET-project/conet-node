@@ -19,6 +19,8 @@ import uuid
 
 
 TS_UNIT = "conet.service"
+RUST_UNITS = ("conet-node.service", "conet-signer.service", "conet-node-first-start.service")
+RUST_PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "Job", "MainPID", "ControlPID")
 STATE_DIRECTORY = Path("/var/lib/conet-node-deploy")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 CGROUP = Path("/sys/fs/cgroup")
@@ -72,6 +74,33 @@ def systemd_ts():
     if not all(name in state for name in TS_PROPERTIES) or state["LoadState"] != "loaded":
         raise DeploymentError("TS unit state is unavailable")
     return state
+
+
+def require_rust_idle():
+    output = run(
+        SYSTEMCTL, "show", "--all", "--no-pager", "--property=" + ",".join(RUST_PROPERTIES),
+        *RUST_UNITS, capture=True,
+    )
+    units = {}
+    for block in output.strip().split("\n\n"):
+        properties = [line.split("=", 1) for line in block.splitlines()]
+        state = dict(properties)
+        unit = state.get("Id")
+        if unit not in RUST_UNITS or unit in units or len(state) != len(properties):
+            raise DeploymentError("Rust unit state is unavailable")
+        units[unit] = state
+    for unit in RUST_UNITS:
+        state = units.get(unit, {})
+        if (
+            state.get("ActiveState") != "inactive" or state.get("SubState") != "dead"
+            or state.get("Job") != "" or state.get("MainPID") != "0" or state.get("ControlPID") != "0"
+        ):
+            raise DeploymentError(f"{unit} is running, has a pending job or cannot be verified")
+        if state.get("LoadState") == "not-found" and state.get("UnitFileState") == "":
+            continue
+        if state.get("LoadState") == "loaded" and state.get("UnitFileState") in ("disabled", "static"):
+            continue
+        raise DeploymentError(f"{unit} is enabled or its inactive state cannot be verified")
 
 
 def require_empty_cgroup(path):
@@ -327,6 +356,7 @@ def prepare(args, path):
         "stage": "preparing", "boot_id": before, "source": str(args.source),
         "source_hashes": hashes, "mailbox": mailbox, "version": args.version,
     }
+    require_rust_idle()
     write_receipt(path, receipt)
     receipt["ts_cgroup"] = stop_ts()
     print("TS_STOP_DISABLE rc=0", flush=True)
@@ -345,6 +375,7 @@ def reboot(path, receipt):
     if receipt["stage"] != "upgraded" or receipt.get("upgrade_rc") != 0 or receipt["boot_id"] != before:
         raise DeploymentError("no completed OS upgrade in this boot")
     require_retired(receipt["ts_cgroup"])
+    require_rust_idle()
     run(SYSTEMCTL, "reboot", "--when=+1min")
     receipt["stage"] = "reboot_requested"
     write_receipt(path, receipt)
@@ -357,6 +388,7 @@ def install(path, receipt):
         raise DeploymentError("a successful OS upgrade and a confirmed new boot are required")
     source = Path(receipt["source"])
     require_retired(receipt["ts_cgroup"])
+    require_rust_idle()
     mailbox = mailbox_preflight(MAILBOX)
     if mailbox != receipt["mailbox"]:
         raise DeploymentError("original mailbox directory changed since preparation")
@@ -381,6 +413,7 @@ def install(path, receipt):
             raise DeploymentError("APT source or keyring changed during update")
         wire_mailbox(mailbox)
         require_retired(receipt["ts_cgroup"])
+        require_rust_idle()
         run(*apt, "--yes", "--no-install-recommends", "--no-remove", "--reinstall",
             "install", f"conet-node={receipt['version']}")
     installed = run(
