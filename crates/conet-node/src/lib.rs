@@ -21,6 +21,7 @@ pub mod mailbox_install;
 pub mod mining_liveness;
 #[cfg(test)]
 pub mod mining_telemetry;
+mod my_ip_address;
 pub mod nr2;
 pub mod online_gate;
 pub mod probe_logic;

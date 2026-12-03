@@ -74,21 +74,16 @@ impl MiningLiveness {
 }
 
 pub async fn run_publisher(ctx: Arc<NodeCtx>) {
-    if !ctx.mining_liveness_enabled {
-        debug!("mining liveness publisher disabled: --mining-liveness not enabled");
-        return;
-    }
-    if ctx.mining_node_ip.is_none() {
-        debug!("mining liveness publisher disabled: --node-ip-address not configured");
-        return;
-    }
     let Some(rpc) = ctx.epoch_rpc.clone() else {
-        debug!("mining liveness publisher disabled: CoNET RPC unavailable");
+        debug!("mining liveness publisher unavailable: no CoNET RPC");
         return;
     };
     let mut last_head = None;
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
+        if ctx.my_ip_address.current().is_none() {
+            continue;
+        }
         match publish_tick(&ctx, &rpc, &mut last_head).await {
             Ok(()) => {}
             Err(error) => warn!(%error, "mining liveness data unavailable; no heartbeat emitted"),
@@ -98,9 +93,14 @@ pub async fn run_publisher(ctx: Arc<NodeCtx>) {
 
 async fn publish_tick(ctx: &NodeCtx, rpc: &Rpc, last_head: &mut Option<u64>) -> Result<(), String> {
     let node_ip_addr = ctx
-        .mining_node_ip
-        .ok_or_else(|| "configured nodeIpAddr unavailable".to_string())?
+        .my_ip_address
+        .current()
+        .ok_or_else(|| "discovered nodeIpAddr unavailable".to_string())?
         .to_string();
+    let listeners = ctx.mining_liveness.wallets();
+    if listeners.is_empty() {
+        return Ok(());
+    }
     match rpc.chain_id().await.map_err(|e| e.to_string())? {
         crate::chain::CONET_CHAIN_ID => {}
         other => return Err(format!("unexpected CoNET chain id {other}")),
@@ -120,7 +120,6 @@ async fn publish_tick(ctx: &NodeCtx, rpc: &Rpc, last_head: &mut Option<u64>) -> 
     let total_users = u64::try_from(rate.total_usrs)
         .map_err(|_| "currentInfo totalUsrs exceeds response range")?;
     let (node_wallets, user_wallets) = ctx.validator_pools.snapshot(Instant::now());
-    let listeners = ctx.mining_liveness.wallets();
     let miner_rate = alloy_primitives::utils::format_ether(rate.miner_rate)
         .parse::<f64>()
         .map_err(|_| "currentInfo minerRate is not numeric")?;
@@ -196,7 +195,7 @@ mod tests {
         let rpc = Rpc::new("http://127.0.0.1:1").unwrap();
         let mut last_head = None;
         let error = publish_tick(&ctx, &rpc, &mut last_head).await.unwrap_err();
-        assert!(error.contains("configured nodeIpAddr unavailable"));
+        assert!(error.contains("discovered nodeIpAddr unavailable"));
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -205,8 +204,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publisher_is_disabled_by_default_and_emits_nothing() {
+    async fn publisher_without_chain_rpc_emits_nothing_even_with_observed_address() {
         let ctx = Arc::new(ctx());
+        ctx.my_ip_address.record("8.8.8.8".parse().unwrap());
         let (_id, mut receiver) = ctx
             .mining_liveness
             .register("0x0000000000000000000000000000000000000002".into())
@@ -270,8 +270,8 @@ mod tests {
 
     #[tokio::test]
     async fn emits_signed_loopback_heartbeat_with_verified_pool_snapshots() {
-        let mut ctx = ctx();
-        ctx.mining_node_ip = Some("203.0.113.7".parse().unwrap());
+        let ctx = ctx();
+        ctx.my_ip_address.record("8.8.8.8".parse().unwrap());
         let miner = "0x0000000000000000000000000000000000000002";
         let user = "0x0000000000000000000000000000000000000003";
         assert!(ctx.validator_pools.record(
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(payload["rate"], 2.5);
         assert_eq!(payload["online"], 17);
         assert_eq!(payload["totalUsers"], 9876);
-        assert_eq!(payload["nodeIpAddr"], "203.0.113.7");
+        assert_eq!(payload["nodeIpAddr"], "8.8.8.8");
         assert_eq!(payload["nodeWallets"][0], miner);
         assert_eq!(payload["userWallets"][0], user);
         assert!(payload.get("connetingNodes").is_none());

@@ -10,10 +10,10 @@
 //!   the signed statement. The node does not check the browser's certificate (the requests carry
 //!   their own authentication, as on `/post`).
 //! - Every data channel the browser opens is one virtual connection carrying the same HTTP bytes
-//!   as TCP :80, handed to `server::handle`. So `/post`, SSE listens, voice and the exit behave
-//!   exactly as over TCP.
+//!   as TCP :80, handed to `server::handle_webrtc`. So `/post`, SSE listens, voice and the exit behave
+//!   as over TCP for those operations. The direct-peer address command requires TCP or TLS.
 use crate::limits::ConnSlot;
-use crate::server::{handle, NodeCtx};
+use crate::server::{handle_webrtc, NodeCtx};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use si_proto::webrtc as w;
 use std::collections::{HashMap, VecDeque};
@@ -615,7 +615,7 @@ impl Server {
             },
         );
         let ctx = self.ctx.clone();
-        tokio::spawn(async move { handle(Box::new(conn), peer, ctx).await });
+        tokio::spawn(async move { handle_webrtc(Box::new(conn), peer, ctx).await });
         // Browser → handler.
         tokio::spawn(async move {
             while let Some(bytes) = in_rx.recv().await {

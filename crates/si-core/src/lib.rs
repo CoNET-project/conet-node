@@ -343,6 +343,14 @@ pub fn classify_post(armor: &str, local: &LocalRoute<'_>, write_keys: &WriteKeys
     };
     let owner_sig = content.get("ownerSignature").and_then(Value::as_str);
     match check_sign_with_owner(message, sig, owner_sig) {
+        Some(cmd)
+            if cmd.get("command").and_then(Value::as_str) == Some(proto::MY_IP_ADDRESS_COMMAND)
+                && kid != local.key_id =>
+        {
+            Decision::Reject {
+                reason: "current_recipient_required",
+            }
+        }
         Some(cmd) => Decision::SignedCommand { command: cmd },
         None => Decision::Reject {
             reason: "signature",
@@ -428,6 +436,9 @@ pub fn check_sign_with_owner(message: &str, sig: &str, owner_sig: Option<&str>) 
         return None;
     }
     let wl = wallet.to_lowercase();
+    if command == proto::MY_IP_ADDRESS_COMMAND && (billing_field.is_some() || v != wl) {
+        return None;
+    }
     if proto::OWNER_BOUND_COMMANDS.contains(&command) && wl != bl {
         let proven = owner_sig.is_some_and(|o| {
             let statement = proto::owner_statement(&eth::keccak_hex(message));

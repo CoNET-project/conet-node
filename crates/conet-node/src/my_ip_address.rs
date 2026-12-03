@@ -1,0 +1,688 @@
+//! One-hop public address discovery over the existing signed and PGP-encrypted node wire.
+use crate::chain::{ChainNode, DEFAULT_NODE_FORWARD_PORT};
+use crate::server::{now_secs, NodeCtx};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use si_crypto::{eth::EthKey, opgp};
+use std::collections::{HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+const VERSION: u8 = 1;
+const REQUEST_WINDOW: u64 = 60;
+const MAX_RECENT_REQUESTS: usize = 8192;
+const MAX_REPLY_BYTES: usize = 512;
+const ATTEMPTS_PER_ROUND: usize = 4;
+const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const REFRESH: Duration = Duration::from_secs(120);
+const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+pub(crate) struct Discovery {
+    observed: Mutex<Option<Observation>>,
+    recent_requests: Mutex<RecentRequests>,
+}
+
+#[derive(Clone, Copy)]
+struct Observation {
+    ip: Ipv4Addr,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct RecentRequests {
+    order: VecDeque<([u8; 16], Instant)>,
+    nonces: HashSet<[u8; 16]>,
+}
+
+impl RecentRequests {
+    fn accept(&mut self, nonce: [u8; 16], now: Instant) -> bool {
+        // A request can arrive one window ahead of its signed clock and remain fresh for another.
+        let retention = Duration::from_secs(2 * REQUEST_WINDOW + 1);
+        while self
+            .order
+            .front()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= retention)
+        {
+            let (expired, _) = self.order.pop_front().expect("checked front");
+            self.nonces.remove(&expired);
+        }
+        if self.nonces.len() >= MAX_RECENT_REQUESTS || !self.nonces.insert(nonce) {
+            return false;
+        }
+        self.order.push_back((nonce, now));
+        true
+    }
+}
+
+impl Discovery {
+    pub(crate) fn current(&self) -> Option<Ipv4Addr> {
+        self.observed
+            .lock()
+            .expect("address observation")
+            .filter(|entry| entry.at.elapsed() < MAX_OBSERVATION_AGE)
+            .map(|entry| entry.ip)
+    }
+
+    pub(crate) fn record(&self, ip: Ipv4Addr) {
+        *self.observed.lock().expect("address observation") = Some(Observation {
+            ip,
+            at: Instant::now(),
+        });
+    }
+
+    pub(crate) fn answer(&self, key_id: &str, peer: IpAddr, command: Value) -> Option<String> {
+        let request: Question = serde_json::from_value(command).ok()?;
+        if request.version != VERSION
+            || request.target_key_id != key_id
+            || now_secs().abs_diff(request.issued_at) > REQUEST_WINDOW
+        {
+            return None;
+        }
+        let nonce = B64.decode(&request.nonce).ok()?.try_into().ok()?;
+        let key = B64.decode(&request.reply_key).ok()?.try_into().ok()?;
+        if !self
+            .recent_requests
+            .lock()
+            .expect("address replay cache")
+            .accept(nonce, Instant::now())
+        {
+            return None;
+        }
+        request.seal(&key, peer)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Question {
+    command: String,
+    version: u8,
+    wallet_address: String,
+    target_key_id: String,
+    nonce: String,
+    issued_at: i64,
+    reply_key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Reply {
+    receipt: String,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0_u8; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
+fn ephemeral_wallet() -> EthKey {
+    loop {
+        // Reject zero and out-of-range scalars rather than biasing the private key.
+        if let Ok(wallet) = EthKey::from_bytes(&random::<32>()) {
+            return wallet;
+        }
+    }
+}
+
+impl Question {
+    fn new(wallet: &EthKey, key_id: String, reply_key: &[u8; 32]) -> Self {
+        Self {
+            command: si_proto::MY_IP_ADDRESS_COMMAND.into(),
+            version: VERSION,
+            wallet_address: wallet.address(),
+            target_key_id: key_id,
+            nonce: B64.encode(random::<16>()),
+            issued_at: now_secs(),
+            reply_key: B64.encode(reply_key),
+        }
+    }
+
+    fn aad(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "conet.si.myIpAddress",
+            self.version,
+            &self.target_key_id,
+            &self.nonce,
+            self.issued_at,
+        ))
+        .expect("serialize IP address receipt context")
+    }
+
+    fn seal(&self, key: &[u8; 32], peer: IpAddr) -> Option<String> {
+        let nonce = random::<12>();
+        let ciphertext = Aes256Gcm::new(key.into())
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: peer.to_string().as_bytes(),
+                    aad: &self.aad(),
+                },
+            )
+            .ok()?;
+        let mut sealed = nonce.to_vec();
+        sealed.extend_from_slice(&ciphertext);
+        serde_json::to_string(&Reply {
+            receipt: B64.encode(sealed),
+        })
+        .ok()
+    }
+
+    fn open(&self, key: &[u8; 32], response: &[u8]) -> Option<IpAddr> {
+        if now_secs().abs_diff(self.issued_at) > REQUEST_WINDOW {
+            return None;
+        }
+        let reply: Reply = serde_json::from_slice(response).ok()?;
+        let sealed = B64.decode(reply.receipt).ok()?;
+        let (nonce, ciphertext) = sealed.split_at_checked(12)?;
+        let text = Aes256Gcm::new(key.into())
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &self.aad(),
+                },
+            )
+            .ok()?;
+        std::str::from_utf8(&text).ok()?.parse().ok()
+    }
+
+    fn post_body(&self, wallet: &EthKey, armor: &str) -> Option<String> {
+        let cert = opgp::PublicCert::from_armor(armor).ok()?;
+        if cert.enc_key_id().as_deref() != Some(self.target_key_id.as_str()) {
+            return None;
+        }
+        let message = serde_json::to_string(self).ok()?;
+        let signature = wallet.sign_message(&message).ok()?;
+        let signed =
+            B64.encode(json!({ "message": message, "signMessage": signature }).to_string());
+        let armor = opgp::encrypt(
+            OsRng,
+            signed.as_bytes(),
+            &cert,
+            opgp::EncryptOpts {
+                text: true,
+                zlib: false,
+                sign_with: None,
+            },
+        )
+        .ok()?;
+        Some(json!({ "data": armor }).to_string())
+    }
+}
+
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(2))
+        .read_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .build()
+}
+
+#[derive(Debug)]
+enum Failure {
+    Request,
+    Transport,
+    Timeout,
+    UnsupportedOrRefused,
+    HttpStatus,
+    InvalidReceipt,
+}
+
+async fn ask(
+    client: &reqwest::Client,
+    peer: SocketAddr,
+    node: &ChainNode,
+) -> Result<IpAddr, Failure> {
+    let key = random::<32>();
+    let armor = node.pgp_armored.clone();
+    let key_id = node.key_id.to_ascii_uppercase();
+    let (request, body) = tokio::task::spawn_blocking(move || {
+        let wallet = ephemeral_wallet();
+        let request = Question::new(&wallet, key_id, &key);
+        let body = request.post_body(&wallet, &armor)?;
+        Some((request, body))
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or(Failure::Request)?;
+    let mut response = client
+        .post(format!("http://{peer}/post"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(transport_failure)?;
+    match response.status() {
+        reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::NOT_FOUND => return Err(Failure::UnsupportedOrRefused),
+        _ => return Err(Failure::HttpStatus),
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
+        if bytes.len() + chunk.len() > MAX_REPLY_BYTES {
+            return Err(Failure::InvalidReceipt);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    request.open(&key, &bytes).ok_or(Failure::InvalidReceipt)
+}
+
+fn transport_failure(error: reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::Timeout
+    } else {
+        Failure::Transport
+    }
+}
+
+fn normalize(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn public_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match normalize(ip) {
+        IpAddr::V4(ip) if crate::init_args::is_global_ipv4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+fn select_peers<'a>(
+    ctx: &NodeCtx,
+    snapshot: &'a [ChainNode],
+    preferred: Option<&str>,
+    offset: &mut usize,
+) -> Vec<(&'a ChainNode, SocketAddr)> {
+    let mut candidates: Vec<_> = snapshot
+        .iter()
+        .filter_map(|node| {
+            if node.key_id.eq_ignore_ascii_case(&ctx.key_id)
+                || ctx
+                    .old_key_ids
+                    .iter()
+                    .any(|key| node.key_id.eq_ignore_ascii_case(key))
+                || node
+                    .port
+                    .is_some_and(|port| port != DEFAULT_NODE_FORWARD_PORT)
+            {
+                return None;
+            }
+            let ip: IpAddr = node.ip.parse().ok()?;
+            if ip.is_unspecified() || ip.is_multicast() {
+                return None;
+            }
+            Some((node, SocketAddr::new(ip, DEFAULT_NODE_FORWARD_PORT)))
+        })
+        .collect();
+    let first = candidates
+        .iter()
+        .position(|(node, _)| Some(node.key_id.as_str()) == preferred)
+        .map(|i| candidates.swap_remove(i));
+    candidates.sort_unstable_by_key(|(node, _)| &node.key_id);
+    if !candidates.is_empty() {
+        let rotate = *offset % candidates.len();
+        candidates.rotate_left(rotate);
+    }
+    *offset = offset.wrapping_add(ATTEMPTS_PER_ROUND - usize::from(first.is_some()));
+
+    first
+        .into_iter()
+        .chain(candidates)
+        .take(ATTEMPTS_PER_ROUND)
+        .collect()
+}
+
+pub(crate) async fn discover(ctx: Arc<NodeCtx>) {
+    let Ok(client) = http_client() else {
+        warn!("myIpAddress HTTP transport unavailable");
+        return;
+    };
+    let mut backoff = INITIAL_BACKOFF;
+    let mut offset = OsRng.next_u32() as usize;
+    let mut preferred = None;
+    let mut reported_available = false;
+    let mut prior_mismatch = None;
+    info!("myIpAddress pending; mining heartbeat address unavailable");
+    loop {
+        let snapshot = ctx
+            .chain
+            .my_ip_peers
+            .read()
+            .expect("nodes for IP discovery")
+            .clone();
+        let candidates = select_peers(&ctx, &snapshot, preferred.as_deref(), &mut offset);
+        let mut observed = None;
+        for (node, peer) in candidates {
+            match ask(&client, peer, node).await {
+                Ok(ip) => {
+                    preferred = Some(node.key_id.clone());
+                    if let Some(ip) = public_ipv4(ip) {
+                        observed = Some(ip);
+                        break;
+                    }
+                    debug!("myIpAddress peer observed an address unusable for mining");
+                }
+                Err(stage) => debug!(?stage, "myIpAddress attempt unavailable"),
+            }
+        }
+        if let Some(ip) = observed {
+            let prior = ctx.my_ip_address.current();
+            ctx.my_ip_address.record(ip);
+            let registered_endpoint_mismatch = snapshot
+                .iter()
+                .find(|node| node.key_id.eq_ignore_ascii_case(&ctx.key_id))
+                .and_then(|node| node.ip.parse().ok())
+                .map(|registered| normalize(registered) != IpAddr::V4(ip));
+            if prior != Some(ip) || prior_mismatch != registered_endpoint_mismatch {
+                info!(
+                    ?registered_endpoint_mismatch,
+                    "myIpAddress confirmed a public IPv4"
+                );
+            }
+            prior_mismatch = registered_endpoint_mismatch;
+            reported_available = true;
+            backoff = INITIAL_BACKOFF;
+            tokio::time::sleep(REFRESH).await;
+        } else {
+            if reported_available && ctx.my_ip_address.current().is_none() {
+                warn!("myIpAddress observation expired; mining heartbeat address unavailable");
+                reported_available = false;
+            }
+            let jitter = Duration::from_millis(OsRng.next_u64() % 1000);
+            tokio::time::sleep(backoff - jitter.min(backoff / 4)).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::RouteTable;
+    use crate::server;
+    use crate::store::MemoryStore;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+
+    fn node() -> (NodeCtx, ChainNode) {
+        let wallet = Arc::new(ephemeral_wallet());
+        let (secret, pgp_armored, key_id) =
+            opgp::generate_route_key(OsRng, &wallet.address()).unwrap();
+        let record = ChainNode {
+            id: 1,
+            key_id: key_id.clone(),
+            ip: "127.0.0.1".into(),
+            pgp_armored,
+            port: None,
+            services: 0,
+            mailbox: true,
+            wallet: Some(wallet.address()),
+        };
+        let ctx = NodeCtx::new(
+            key_id.clone(),
+            Arc::new(opgp::SecretCert::from_armor(&secret, "").unwrap()),
+            wallet.clone(),
+            wallet,
+            Arc::new(RouteTable::new(&key_id, Duration::from_secs(60))),
+            Arc::new(MemoryStore::default()),
+        );
+        (ctx, record)
+    }
+
+    async fn serve(ctx: NodeCtx) -> (SocketAddr, JoinHandle<std::io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (addr, tokio::spawn(server::serve(listener, Arc::new(ctx))))
+    }
+
+    async fn post(addr: SocketAddr, body: &str, headers: &str) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST /post HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len(),
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        (
+            headers.lines().next().unwrap().into(),
+            body.as_bytes().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn direct_socket_receipt_ignores_ip_claims_and_rejects_replay() {
+        let (ctx, peer) = node();
+        assert!(ctx.my_ip_address.current().is_none());
+        let (addr, server) = serve(ctx).await;
+        let wallet = ephemeral_wallet();
+        let key = random();
+        let request = Question::new(&wallet, peer.key_id.clone(), &key);
+        let body = request.post_body(&wallet, &peer.pgp_armored).unwrap();
+        let (status, response) = post(
+            addr,
+            &body,
+            "Forwarded: for=192.0.2.77\r\nX-Forwarded-For: 198.51.100.4\r\n",
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(request.open(&key, &response), Some(addr.ip()));
+        assert!(public_ipv4(request.open(&key, &response).unwrap()).is_none());
+        assert!(post(addr, &body, "").await.0.starts_with("HTTP/1.1 404"));
+
+        let mut response: Reply = serde_json::from_slice(&response).unwrap();
+        let mut decoded = B64.decode(&response.receipt).unwrap();
+        decoded[12] ^= 1;
+        response.receipt = B64.encode(decoded);
+        assert!(request
+            .open(&key, &serde_json::to_vec(&response).unwrap())
+            .is_none());
+
+        let invalid = Question::new(&wallet, peer.key_id, &key);
+        let bad_signature = invalid
+            .post_body(&ephemeral_wallet(), &peer.pgp_armored)
+            .unwrap();
+        assert!(post(addr, &bad_signature, "")
+            .await
+            .0
+            .starts_with("HTTP/1.1 404"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn forwards_hop_proof_but_destination_declines_forwarded_address_queries() {
+        let (ctx, peer) = node();
+        let (destination, destination_task) = serve(ctx).await;
+        let (forwarder, _) = node();
+        forwarder
+            .routes
+            .replace_nodes([(peer.key_id.clone(), destination)]);
+        let (forwarder, forwarder_task) = serve(forwarder).await;
+        let wallet = ephemeral_wallet();
+        let key = random();
+        let request = Question::new(&wallet, peer.key_id, &key);
+        let body = request.post_body(&wallet, &peer.pgp_armored).unwrap();
+
+        for header in ["X-CoNET-Hop-Sigs: \r\n", "X-CoNET-Hop-Sigs: []\r\n"] {
+            assert!(post(destination, &body, header)
+                .await
+                .0
+                .starts_with("HTTP/1.1 404"));
+        }
+        assert!(post(forwarder, &body, "")
+            .await
+            .0
+            .starts_with("HTTP/1.1 404"));
+        let (status, response) = post(destination, &body, "").await;
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(request.open(&key, &response), Some(destination.ip()));
+        destination_task.abort();
+        forwarder_task.abort();
+    }
+
+    #[tokio::test]
+    async fn old_response_and_redirect_leave_real_transport_free_to_try_another_peer() {
+        let (ctx, peer) = node();
+        let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old.local_addr().unwrap();
+        let redirect_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_location = redirect_target.local_addr().unwrap();
+        let old_task = tokio::spawn(async move {
+            for reply in [
+                crate::http::not_found(),
+                format!("HTTP/1.1 302 Found\r\nLocation: http://{redirect_location}/post\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(),
+            ] {
+                let (mut stream, _) = old.accept().await.unwrap();
+                let request = crate::http::read_request(&mut stream, &Default::default()).await.unwrap();
+                assert_eq!(request.path, "/post");
+                stream.write_all(&reply).await.unwrap();
+            }
+        });
+        let client = http_client().unwrap();
+        assert!(matches!(
+            ask(&client, old_addr, &peer).await,
+            Err(Failure::UnsupportedOrRefused)
+        ));
+        assert!(matches!(
+            ask(&client, old_addr, &peer).await,
+            Err(Failure::HttpStatus)
+        ));
+        old_task.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), redirect_target.accept())
+                .await
+                .is_err()
+        );
+        let (addr, server) = serve(ctx).await;
+        assert_eq!(ask(&client, addr, &peer).await.unwrap(), addr.ip());
+        server.abort();
+    }
+
+    #[test]
+    fn candidate_batches_rotate_to_include_new_peers() {
+        let (mut ctx, own) = node();
+        ctx.old_key_ids = vec!["ALIAS".into()];
+        let mut snapshot = vec![own.clone()];
+        for i in 0..10 {
+            snapshot.push(ChainNode {
+                key_id: format!("OLD-{i}"),
+                ..own.clone()
+            });
+        }
+        snapshot.push(ChainNode {
+            key_id: "ALIAS".into(),
+            ..own.clone()
+        });
+        snapshot.push(ChainNode {
+            key_id: "NOT-HTTP-80".into(),
+            port: Some(8080),
+            ..own.clone()
+        });
+        let mut offset = 0;
+        let first = select_peers(&ctx, &snapshot, Some("OLD-9"), &mut offset);
+        assert_eq!(first.len(), ATTEMPTS_PER_ROUND);
+        assert_eq!(first[0].0.key_id, "OLD-9");
+        assert!(first
+            .iter()
+            .all(|(node, addr)| node.key_id.starts_with("OLD-") && addr.port() == 80));
+        snapshot.push(ChainNode {
+            key_id: "NEW".into(),
+            ..own
+        });
+
+        let mut visited = HashSet::new();
+        for _ in 0..4 {
+            let peers = select_peers(&ctx, &snapshot, Some("OLD-9"), &mut offset);
+            assert_eq!(peers.len(), ATTEMPTS_PER_ROUND);
+            visited.extend(peers.into_iter().map(|(node, _)| node.key_id.as_str()));
+        }
+        assert_eq!(visited.len(), 11);
+        assert!(visited.contains("NEW"));
+    }
+
+    #[tokio::test]
+    async fn webrtc_transport_and_retiring_recipient_cannot_answer() {
+        let (ctx, peer) = node();
+        let wallet = ephemeral_wallet();
+        let key = random();
+        let request = Question::new(&wallet, peer.key_id.clone(), &key);
+        let body = request.post_body(&wallet, &peer.pgp_armored).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = Arc::new(ctx);
+        let webrtc_ctx = ctx.clone();
+        let virtual_transport = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            server::handle_webrtc(Box::new(stream), peer, webrtc_ctx).await;
+        });
+        assert!(post(addr, &body, "").await.0.starts_with("HTTP/1.1 404"));
+        virtual_transport.await.unwrap();
+
+        let mut ctx = Arc::try_unwrap(ctx).ok().unwrap();
+        ctx.old_key_ids = vec![peer.key_id];
+        ctx.key_id = "1234567890ABCDEF".into();
+        let (addr, server) = serve(ctx).await;
+        assert!(post(addr, &body, "").await.0.starts_with("HTTP/1.1 404"));
+        server.abort();
+    }
+
+    #[test]
+    fn receipt_binds_request_version_recipient_nonce_and_time() {
+        let wallet = ephemeral_wallet();
+        let key = random();
+        let mut request = Question::new(&wallet, "1234567890ABCDEF".into(), &key);
+        let response = request.seal(&key, "2001:db8::1".parse().unwrap()).unwrap();
+        assert_eq!(
+            request.open(&key, response.as_bytes()),
+            Some("2001:db8::1".parse().unwrap())
+        );
+
+        request.version += 1;
+        assert!(request.open(&key, response.as_bytes()).is_none());
+        request.version -= 1;
+        request.target_key_id.make_ascii_lowercase();
+        assert!(request.open(&key, response.as_bytes()).is_none());
+        request.target_key_id.make_ascii_uppercase();
+        request.nonce = B64.encode(random::<16>());
+        assert!(request.open(&key, response.as_bytes()).is_none());
+        request.issued_at -= REQUEST_WINDOW as i64 + 1;
+        assert!(request.open(&key, response.as_bytes()).is_none());
+
+        assert_eq!(
+            public_ipv4("::ffff:8.8.8.8".parse().unwrap()),
+            Some(Ipv4Addr::new(8, 8, 8, 8))
+        );
+        for unusable in [
+            "::ffff:10.2.3.4",
+            "127.0.0.1",
+            "100.64.1.1",
+            "203.0.113.1",
+            "2001:db8::1",
+        ] {
+            assert!(public_ipv4(unusable.parse().unwrap()).is_none());
+        }
+    }
+}

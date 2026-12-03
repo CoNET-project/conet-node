@@ -46,8 +46,11 @@ pub fn owner_statement(message_hash_hex: &str) -> String {
     format!("CoNET-SI owner authorization v1\n{message_hash_hex}")
 }
 
+pub const MY_IP_ADDRESS_COMMAND: &str = "myIpAddress";
+
 /// define.d.ts `SICommandObj.command`. Anything else is closed by SI's `default` branch.
-pub const KNOWN_COMMANDS: [&str; 24] = [
+pub const KNOWN_COMMANDS: [&str; 25] = [
+    MY_IP_ADDRESS_COMMAND,
     "SilentPass",
     "SaaS_Sock5",
     "mining",

@@ -95,14 +95,15 @@ fn public_ips_from(value: Option<&str>, egress_on: bool) -> Result<Vec<std::net:
         .collect()
 }
 
-/// Explicit public address advertised by the mining heartbeat. Never substitute a client's IP.
-fn mining_node_ip_from(value: Option<&str>) -> Result<Option<std::net::Ipv4Addr>, String> {
-    value
-        .map(|v| {
-            v.parse::<std::net::Ipv4Addr>()
-                .map_err(|_| "--node-ip-address must be one IPv4 address".to_string())
+/// Detect either retired option even in the old inline option spelling.
+fn removed_mining_flag(args: &[String]) -> Option<&'static str> {
+    ["--mining-liveness", "--node-ip-address"]
+        .into_iter()
+        .find(|flag| {
+            args.iter()
+                .skip(1)
+                .any(|arg| arg.split('=').next() == Some(*flag))
         })
-        .transpose()
 }
 
 /// `--max-body`: a byte count. Absent keeps the default (256 KiB). Given but empty or not a
@@ -122,7 +123,7 @@ fn max_body_from(value: Option<&str>) -> Result<Option<usize>, String> {
 /// followed by another flag, empty, or blank), would otherwise fall back to a default, to a
 /// different route, key, storage or certificate source, or to a built-in address. The node
 /// refuses to start instead. Only the flag name is printed, never a value.
-const FAIL_CLOSED_FLAGS: [&str; 32] = [
+const FAIL_CLOSED_FLAGS: [&str; 31] = [
     "--ts-mailbox-digest",
     "--import-ts-mailbox",
     "--export-ts-mailbox",
@@ -135,7 +136,6 @@ const FAIL_CLOSED_FLAGS: [&str; 32] = [
     "--ts-mailbox-dir",
     "--mailbox-marker",
     "--mailbox-upgrade-record",
-    "--node-ip-address",
     "--listen",
     "--health-listen",
     "--tls-cert",
@@ -305,6 +305,11 @@ fn run_ts_mailbox(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_argv()?;
+    if let Some(flag) = removed_mining_flag(argv()) {
+        return Err(format!(
+            "{flag} was removed; remove it from the effective node command. Mining uses automatic myIpAddress discovery."
+        ).into());
+    }
     if flag("--selftest") {
         return match selftest() {
             Ok(()) => {
@@ -437,7 +442,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
     );
     ctx.epoch_rpc = epoch_rpc;
-    ctx.mining_node_ip = mining_node_ip_from(arg("--node-ip-address").as_deref())?;
     // Off unless asked: node-side delivery evidence for tests (see `evidence`).
     if let Some(path) = arg("--evidence-log") {
         let log =
@@ -445,7 +449,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log.start(env!("CARGO_PKG_VERSION"));
         ctx.evidence = Some(Arc::new(log));
     }
-    ctx.mining_liveness_enabled = flag("--mining-liveness");
     let api_base = setting("--api-base");
     if let (true, Some(base), Some(ur)) = (
         push_enabled(api_base.as_deref(), user_routes.is_some()),
@@ -747,10 +750,10 @@ fn egress_exit(
 
 #[cfg(test)]
 mod arg_tests {
-    use super::{arg_in, flag_in, mining_node_ip_from};
+    use super::{arg_in, removed_mining_flag};
 
     /// Every flag `main` reads through `arg()`.
-    const FLAGS: [&str; 36] = [
+    const FLAGS: [&str; 35] = [
         "--acme-cache",
         "--acme-contact",
         "--acme-directory",
@@ -771,7 +774,6 @@ mod arg_tests {
         "--mailbox-upgrade-record",
         "--max-body",
         "--node-lens",
-        "--node-ip-address",
         "--node-registry",
         "--public-ip",
         "--routes",
@@ -794,24 +796,19 @@ mod arg_tests {
     }
 
     #[test]
-    fn mining_node_ip_is_explicit_and_strict() {
-        assert_eq!(mining_node_ip_from(None), Ok(None));
+    fn old_mining_flags_are_rejected_with_or_without_inline_values() {
+        assert_eq!(removed_mining_flag(&argv(&["bin"])), None);
         assert_eq!(
-            mining_node_ip_from(Some("203.0.113.7")),
-            Ok(Some("203.0.113.7".parse().unwrap()))
+            removed_mining_flag(&argv(&["bin", "--public-ip", "203.0.113.7"])),
+            None
         );
-        assert!(mining_node_ip_from(Some("203.0.113.7:80")).is_err());
-        assert!(mining_node_ip_from(Some("2001:db8::1")).is_err());
-        assert!(mining_node_ip_from(Some(" ")).is_err());
-    }
-
-    #[test]
-    fn mining_liveness_requires_an_explicit_flag() {
-        assert!(!flag_in(&argv(&["bin"]), "--mining-liveness"));
-        assert!(flag_in(
-            &argv(&["bin", "--mining-liveness"]),
-            "--mining-liveness"
-        ));
+        for name in ["--mining-liveness", "--node-ip-address"] {
+            assert_eq!(removed_mining_flag(&argv(&["bin", name])), Some(name));
+            assert_eq!(
+                removed_mining_flag(&argv(&["bin", &format!("{name}=value")])),
+                Some(name)
+            );
+        }
     }
 
     #[test]

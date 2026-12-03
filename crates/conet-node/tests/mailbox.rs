@@ -518,14 +518,14 @@ async fn legacy_chat_listen_marks_online_and_health_reports_it() {
     let r: Value = serde_json::from_str(&post(n.a, &command(&n.g, "other", q, 41)).await).unwrap();
     assert_eq!(r["online"], true, "legacy listen counts as online");
 
-    // plain `mining` (no chat label) is disabled unless liveness is opted in.
+    // Plain `mining` needs a discovered public address; the chat listen remains available.
     // `post()` strips the HTTP status line, so assert the complete error body.
     let cmd = json!({ "command": "mining", "walletAddress": client });
     let response: Value =
         serde_json::from_str(&post(n.a, &command(&n.g, "client", cmd, 42)).await).unwrap();
     assert_eq!(
         response,
-        json!({ "ok": false, "error": "mining_liveness_disabled" })
+        json!({ "ok": false, "error": "mining_liveness_unavailable" })
     );
 
     let mut h = TcpStream::connect(n.health).await.unwrap();

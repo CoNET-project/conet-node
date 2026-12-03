@@ -2,12 +2,12 @@
 //! random jitter so the fleet does not hit the RPC at once), refuse suspicious shrinkage, and
 //! force a full read daily. Mirrors SI `guardianNodes.ts` without its storage-root specifics,
 //! which live in the [`NodeSource`] implementation.
-use crate::chain::{NodeSource, TableSnapshot, DEFAULT_NODE_FORWARD_PORT};
+use crate::chain::{ChainNode, NodeSource, TableSnapshot, DEFAULT_NODE_FORWARD_PORT};
 use crate::route::RouteTable;
 use rand_core::{OsRng, RngCore};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -38,6 +38,8 @@ impl Default for WatchOpts {
 #[derive(Default)]
 pub struct ChainState {
     pub block: AtomicU64,
+    /// Last node roster accepted by the watcher, including validated public certificates.
+    pub(crate) my_ip_peers: RwLock<Arc<[ChainNode]>>,
 }
 
 fn rand_below(max: Duration) -> Duration {
@@ -134,6 +136,8 @@ pub async fn run(
                                     block,
                                     "node table applied"
                                 );
+                                *chain.my_ip_peers.write().expect("nodes for IP discovery") =
+                                    snap.nodes.into();
                                 applied = Some((snap.version, Instant::now()));
                             } else {
                                 invalidate_wallet_snapshot(&routes, &mut applied);

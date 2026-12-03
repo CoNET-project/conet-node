@@ -26,7 +26,10 @@ impl EthKey {
     pub fn from_hex(private_key: &str) -> Result<Self> {
         let raw = hex::decode(private_key.trim_start_matches("0x"))
             .map_err(|e| Error::Eth(e.to_string()))?;
-        SigningKey::from_slice(&raw)
+        Self::from_bytes(&raw)
+    }
+    pub fn from_bytes(private_key: &[u8]) -> Result<Self> {
+        SigningKey::from_slice(private_key)
             .map(Self)
             .map_err(|e| Error::Eth(e.to_string()))
     }

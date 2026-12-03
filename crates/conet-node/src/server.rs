@@ -62,11 +62,7 @@ pub struct NodeCtx {
         Option<Arc<dyn crate::validator_wallet_source::ValidatorWalletSource>>,
     pub validator_pools: Arc<crate::validator_mining::Pools>,
     pub mining_liveness: Arc<crate::mining_liveness::MiningLiveness>,
-    /// Explicitly opt into CoNET mining SSE publishing; disabled by default.
-    pub mining_liveness_enabled: bool,
-    /// Explicit address advertised in SI mining heartbeats. The remote connection peer's IP is
-    /// not an authoritative substitute for this node's configured public address.
-    pub mining_node_ip: Option<std::net::Ipv4Addr>,
+    pub(crate) my_ip_address: crate::my_ip_address::Discovery,
     /// `--evidence-log`: node-side delivery evidence rows. None = off (default).
     pub evidence: Option<Arc<crate::evidence::EvidenceLog>>,
 }
@@ -109,8 +105,7 @@ impl NodeCtx {
             validator_wallet_source: None,
             validator_pools: Arc::new(crate::validator_mining::Pools::default()),
             mining_liveness: Arc::new(crate::mining_liveness::MiningLiveness::default()),
-            mining_liveness_enabled: false,
-            mining_node_ip: None,
+            my_ip_address: crate::my_ip_address::Discovery::default(),
             evidence: None,
         }
     }
@@ -209,6 +204,7 @@ pub async fn serve(listener: TcpListener, ctx: Arc<NodeCtx>) -> std::io::Result<
     tokio::spawn(ctx.voice.clone().sweep_loop());
     tokio::spawn(ctx.validator_pools.clone().sweep_loop());
     tokio::spawn(crate::mining_liveness::run_publisher(ctx.clone()));
+    tokio::spawn(crate::my_ip_address::discover(ctx.clone()));
     let slots = Arc::new(Semaphore::new(ctx.max_connections));
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -234,7 +230,20 @@ pub async fn serve(listener: TcpListener, ctx: Arc<NodeCtx>) -> std::io::Result<
     }
 }
 
-pub(crate) async fn handle(mut stream: Conn, peer: SocketAddr, ctx: Arc<NodeCtx>) {
+pub(crate) async fn handle(stream: Conn, peer: SocketAddr, ctx: Arc<NodeCtx>) {
+    handle_connection(stream, peer, ctx, true).await;
+}
+
+pub(crate) async fn handle_webrtc(stream: Conn, peer: SocketAddr, ctx: Arc<NodeCtx>) {
+    handle_connection(stream, peer, ctx, false).await;
+}
+
+async fn handle_connection(
+    mut stream: Conn,
+    peer: SocketAddr,
+    ctx: Arc<NodeCtx>,
+    direct_tcp: bool,
+) {
     let req = match http::read_request(&mut stream, &ctx.limits).await {
         Ok(r) => r,
         Err(ReadError::Closed) => return,
@@ -252,7 +261,7 @@ pub(crate) async fn handle(mut stream: Conn, peer: SocketAddr, ctx: Arc<NodeCtx>
         ("OPTIONS", _) => {
             let _ = stream.write_all(&http::options_204()).await;
         }
-        ("POST", p) if p.starts_with("/post") => post(stream, peer, req, ctx).await,
+        ("POST", p) if p.starts_with("/post") => post(stream, peer, req, ctx, direct_tcp).await,
         // The public liveness probe: the PWA and worker mark a node healthy only on 200 to 399 for a bare `GET /` (chat SDK nodes.ts probeGossipNode)
         // and choose entries from the healthy ones. TS answers with a proxied home page; here a fixed minimal page, no identity, no proxying.
         ("GET", "/") => {
@@ -288,7 +297,13 @@ fn request_has_upgrade(request: &http::Request) -> bool {
         })
 }
 
-async fn post(mut stream: Conn, peer: SocketAddr, req: http::Request, ctx: Arc<NodeCtx>) {
+async fn post(
+    mut stream: Conn,
+    peer: SocketAddr,
+    req: http::Request,
+    ctx: Arc<NodeCtx>,
+    direct_tcp: bool,
+) {
     let Ok(body) = String::from_utf8(req.body) else {
         let _ = stream.write_all(&http::not_found()).await;
         return;
@@ -425,6 +440,32 @@ async fn post(mut stream: Conn, peer: SocketAddr, req: http::Request, ctx: Arc<N
                 }
                 Resolved::NoRoute | Resolved::LookupUnavailable => unreachable!("handled above"),
             }
+        }
+        Step::Command {
+            command,
+            signed,
+            hops,
+        } if command["command"].as_str() == Some(si_proto::MY_IP_ADDRESS_COMMAND) => {
+            // A parsed empty hop list alone would miss an explicitly supplied empty hop header.
+            let has_hop_header = req.header_lines.iter().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(si_proto::SI_HOP_SIG_HEADER))
+            });
+            let response = if signed
+                && direct_tcp
+                && req.path == "/post"
+                && hops.is_empty()
+                && !has_hop_header
+            {
+                ctx.my_ip_address
+                    .answer(&ctx.key_id, peer.ip(), command)
+                    .map(|body| http::ok_200(&body))
+            } else {
+                None
+            };
+            let _ = stream
+                .write_all(&response.unwrap_or_else(http::not_found))
+                .await;
         }
         Step::Command {
             command, signed, ..

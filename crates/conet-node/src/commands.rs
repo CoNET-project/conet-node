@@ -103,14 +103,6 @@ async fn mining_liveness_unavailable(stream: &mut Conn) {
         .await;
 }
 
-async fn mining_liveness_disabled(stream: &mut Conn) {
-    let _ = stream
-        .write_all(&http::service_unavailable(
-            r#"{"ok":false,"error":"mining_liveness_disabled"}"#,
-        ))
-        .await;
-}
-
 pub async fn dispatch(
     mut stream: Conn,
     peer: SocketAddr,
@@ -123,8 +115,6 @@ pub async fn dispatch(
         "mining" if matches!(s(&command, "listenKind"), "" | "mining") => {
             if !signed {
                 not_found(&mut stream).await;
-            } else if !ctx.mining_liveness_enabled {
-                mining_liveness_disabled(&mut stream).await;
             } else {
                 mining_liveness_listen(stream, peer, command, ctx).await;
             }
@@ -439,7 +429,7 @@ async fn mining_liveness_listen(
     if !eth::is_address(&wallet) {
         return not_found(&mut stream).await;
     }
-    if ctx.mining_node_ip.is_none() {
+    if ctx.my_ip_address.current().is_none() {
         return mining_liveness_unavailable(&mut stream).await;
     }
     let Some(rpc) = ctx.epoch_rpc.as_ref() else {
@@ -788,8 +778,7 @@ mod validator_tests {
     #[tokio::test]
     async fn mining_listener_without_node_ip_returns_unavailable() {
         let (server, mut client) = tokio::io::duplex(2048);
-        let mut ctx = ctx();
-        Arc::get_mut(&mut ctx).unwrap().mining_liveness_enabled = true;
+        let ctx = ctx();
         dispatch(
             Box::new(server),
             "127.0.0.1:1".parse().unwrap(),
@@ -810,8 +799,10 @@ mod validator_tests {
     }
 
     #[tokio::test]
-    async fn mining_listener_is_disabled_by_default() {
+    async fn mining_listener_with_discovery_still_needs_rpc() {
         let (server, mut client) = tokio::io::duplex(2048);
+        let ctx = ctx();
+        ctx.my_ip_address.record("8.8.8.8".parse().unwrap());
         dispatch(
             Box::new(server),
             "127.0.0.1:1".parse().unwrap(),
@@ -820,14 +811,14 @@ mod validator_tests {
                 "walletAddress":"0x0000000000000000000000000000000000000002"
             }),
             true,
-            ctx(),
+            ctx,
         )
         .await;
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         let response = String::from_utf8(response).unwrap();
         assert!(response.starts_with("HTTP/1.1 503"));
-        assert!(response.contains(r#""error":"mining_liveness_disabled""#));
+        assert!(response.contains(r#""error":"mining_liveness_unavailable""#));
     }
 
     async fn rpc_url(responses: Vec<(String, String)>) -> String {
