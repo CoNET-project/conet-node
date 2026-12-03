@@ -357,15 +357,18 @@ async fn post(mut stream: Conn, peer: SocketAddr, req: http::Request, ctx: Arc<N
                     let hops_len = hops.len();
                     let evidence_armor = ctx.evidence.is_some().then(|| armor.clone());
                     let h = crate::store::armor_hash(&armor);
-                    let report = ctx.mailbox.deliver_report(
-                        &key_id,
-                        Stored {
-                            armor,
-                            no_push,
-                            hop_bytes,
-                            hops: hops_len,
-                        },
-                    );
+                    let report = ctx
+                        .mailbox
+                        .deliver_async(
+                            key_id,
+                            Stored {
+                                armor,
+                                no_push,
+                                hop_bytes,
+                                hops: hops_len,
+                            },
+                        )
+                        .await;
                     if let (Some(ev), Some(a)) = (&ctx.evidence, evidence_armor) {
                         ev.store(received.as_ref(), &a, report);
                     }

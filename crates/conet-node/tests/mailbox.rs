@@ -341,6 +341,55 @@ async fn ts_files_drive_the_real_ack_and_listen_reports_corruption() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ts_mailbox_preserves_multisession_delivery_and_ack_across_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = start_with_mailbox(Some(dir.path())).await;
+    let user = pubkey(&n.g, "user");
+    let offline = enc(74, "ordinary offline mail", &user);
+    let live = enc(75, "ordinary live mail", &user);
+
+    let reply = post(n.a, &offline).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        json!({ "ok": true, "stored": true, "h": armor_hash(&offline) }),
+    );
+
+    let mut first = Listen::connect(&n, 76).await;
+    let mut second = Listen::connect(&n, 77).await;
+    assert_eq!(first.next().await.unwrap()["data"], offline);
+    assert_eq!(second.next().await.unwrap()["data"], offline);
+
+    let reply = post(n.a, &live).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        json!({ "ok": true, "stored": true, "h": armor_hash(&live) }),
+    );
+    assert_eq!(first.next().await.unwrap()["data"], live);
+    assert_eq!(second.next().await.unwrap()["data"], live);
+
+    let ack = json!({
+        "command": "gossip_delivery_ack",
+        "walletAddress": n.g["wallets"]["client"]["address"],
+        "armorHash": armor_hash(&offline),
+        "timestamp": now()
+    });
+    let ack = command(&n.g, "client", ack, 78);
+    for removed in [true, false] {
+        let reply = post(n.a, &ack).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({ "ok": true, "removed": removed }),
+        );
+    }
+
+    drop(first);
+    drop(second);
+    let mut resumed = Listen::connect(&n, 79).await;
+    assert_eq!(resumed.next().await.unwrap()["data"], live);
+    assert!(resumed.next().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn live_offline_ack_and_queries() {
     let n = start().await;
     let user = pubkey(&n.g, "user");

@@ -374,15 +374,18 @@ pub async fn offer_store(mut stream: Conn, c: Value, ctx: Arc<NodeCtx>) {
             // Delivered only when the callee's mailbox is this node; stored without a chat push.
             match ctx.resolve(&key).await {
                 Resolved::Local => {
-                    let report = ctx.mailbox.deliver_report(
-                        &key,
-                        Stored {
-                            armor: armor.clone(),
-                            no_push: true,
-                            hop_bytes: 0,
-                            hops: 0,
-                        },
-                    );
+                    let report = ctx
+                        .mailbox
+                        .deliver_async(
+                            key.clone(),
+                            Stored {
+                                armor: armor.clone(),
+                                no_push: true,
+                                hop_bytes: 0,
+                                hops: 0,
+                            },
+                        )
+                        .await;
                     mailbox_failed = report.outcome == SaveResult::Failed;
                     out.insert("delivered".into(), json!(!mailbox_failed));
                 }

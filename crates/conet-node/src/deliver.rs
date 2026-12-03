@@ -282,15 +282,18 @@ async fn send_slot(
         Target::Invalid => Outcome::ChainInvalid,
         Target::Local => {
             let hop_bytes = Node::verified_hop_bytes(hops, crate::server::now_secs());
-            let report = ctx.mailbox.deliver_report(
-                key_id,
-                Stored {
-                    armor: armor.to_string(),
-                    no_push,
-                    hop_bytes,
-                    hops: hops.len(),
-                },
-            );
+            let report = ctx
+                .mailbox
+                .deliver_async(
+                    key_id.to_owned(),
+                    Stored {
+                        armor: armor.to_string(),
+                        no_push,
+                        hop_bytes,
+                        hops: hops.len(),
+                    },
+                )
+                .await;
             if let Some(ev) = &ctx.evidence {
                 ev.store(None, armor, report);
             }
