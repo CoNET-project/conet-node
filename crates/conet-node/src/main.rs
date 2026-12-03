@@ -1,7 +1,7 @@
 //! `conet-node` daemon (M1).
 //!
 //! Production: `--signer-socket <path>`; keys stay in the `conet-signer` process.
-//! `--insecure-dev-keys` reads a TEST route key and wallet for local networks only.
+//! Local key fixtures are available only in builds with the `test-fault` feature.
 //! `--ts-mailbox-dir <absolute path>` uses the original TS mailbox and voice offer files.
 //!
 //! Routes: `--rpc <url>` reads the node table (GuardianNodesInfoV6, or NodeRegistryV2 with
@@ -193,6 +193,7 @@ fn keys() -> Result<Keys, Box<dyn std::error::Error>> {
         let old = c.old_route_key_ids().to_vec();
         return Ok((c.clone(), c.clone(), c, id, old));
     }
+    #[cfg(feature = "test-fault")]
     if flag("--insecure-dev-keys") {
         eprintln!("WARNING: --insecure-dev-keys is for local test networks with test keys only");
         let armor = std::fs::read_to_string(
@@ -206,7 +207,7 @@ fn keys() -> Result<Keys, Box<dyn std::error::Error>> {
         let w = Arc::new(si_crypto::eth::EthKey::from_hex(&hex)?);
         return Ok((Arc::new(key), w.clone(), w, id, vec![]));
     }
-    Err("need --signer-socket <path> (or --insecure-dev-keys for local tests)".into())
+    Err("need --signer-socket <path>".into())
 }
 
 /// `--selftest`: known-answer checks the updater runs on a staged binary before switching to it.

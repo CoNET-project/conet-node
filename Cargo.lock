@@ -1067,6 +1067,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
  "base64 0.22.1",
+ "conet-node",
  "futures-util",
  "hex",
  "hickory-resolver",

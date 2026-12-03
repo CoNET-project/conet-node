@@ -19,8 +19,8 @@
 //!        `--quota-config <json>` overrides the defaults (see quota.example.json).
 //!        `--topup-config <json>` with `--topup-state <file>` enables the approved main-wallet
 //!        topUp entry for AUTO-TOPUP (see topup.example.json); both or neither.
-//! The KEK comes from systemd-creds (`$CREDENTIALS_DIRECTORY/conet-node-kek`); `--insecure-kek-file`
-//! exists for tests and local networks only.
+//! The KEK comes from systemd-creds (`$CREDENTIALS_DIRECTORY/conet-node-kek`).
+//! An explicit local fixture file is available only with the `test-fault` feature.
 use si_signer::{atomic, first_start, init_config, kek, keystore, server, service_ready, ts_setup};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,13 +38,14 @@ fn arg_in(args: &[String], name: &str) -> Option<String> {
     (!v.starts_with("--")).then(|| v.clone())
 }
 /// The value flags this binary reads through `arg()`. `--allow-bind` is a switch (`flag()`).
-const VALUE_FLAGS: [&str; 24] = [
+const VALUE_FLAGS: &[&str] = &[
     "--allow-uid",
     "--anchor-node-id",
     "--create",
     "--expect-key-id",
     "--expect-wallet",
     "--init-config",
+    #[cfg(feature = "test-fault")]
     "--insecure-kek-file",
     "--kek-credential",
     "--keystore",
@@ -69,8 +70,7 @@ const VALUE_FLAGS: [&str; 24] = [
 /// stand-in `systemd-run`, a fake `/proc`, ...). A release build refuses them: the program that
 /// runs as root must not be steerable away from the real system files. They are honored only in
 /// builds with the `test-fault` feature, which this package enables for its own tests through a
-/// dev-dependency and which no release build has. (`--insecure-kek-file` is the older, separately
-/// tracked S7 flag and is not changed here.)
+/// dev-dependency. The package build does not enable it.
 #[cfg_attr(feature = "test-fault", allow(dead_code))]
 const TEST_HOOK_FLAGS: [&str; 7] = [
     "--passwd-file",
@@ -163,13 +163,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The KEK is read only by the commands that open or seal a keystore (not by `first-start`,
     // which runs as root before the KEK credential may even exist).
     let load_kek = || -> Result<Zeroizing<[u8; 32]>, Box<dyn std::error::Error>> {
-        let kek_path = arg("--insecure-kek-file").map(PathBuf::from);
-        if kek_path.is_some() {
-            eprintln!(
-                "WARNING: --insecure-kek-file is for tests only; production uses systemd-creds"
-            );
-        }
-        kek::load(kek_path.as_deref()).map_err(|e| {
+        #[cfg(feature = "test-fault")]
+        let result = match arg("--insecure-kek-file") {
+            Some(path) => {
+                eprintln!(
+                    "WARNING: --insecure-kek-file is for tests only; production uses systemd-creds"
+                );
+                kek::load_test_file(std::path::Path::new(&path))
+            }
+            None => kek::load(),
+        };
+        #[cfg(not(feature = "test-fault"))]
+        let result = kek::load();
+        result.map_err(|e| {
             let d = match e {
                 kek::KekError::NotProvided => "not_provided",
                 kek::KekError::Read(_) => "read",

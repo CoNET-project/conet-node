@@ -11,8 +11,7 @@ name = "conet-signer"
 path = "src/main.rs"
 
 [features]
-# Fault points for process-kill tests (src/atomic.rs). Enabled for this package's own tests via
-# the self dev-dependency below; never in a release build.
+# Enables process fault points and local KEK fixtures for this package's tests only.
 test-fault = []
 
 [dependencies]

@@ -54,6 +54,16 @@ class Binary(unittest.TestCase):
                     b.check_binary(p)
 
 
+    def test_release_elf_must_exclude_local_identity_inputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            for flag in (b"--insecure-dev-keys", b"--insecure-kek-file"):
+                with self.subTest(flag=flag):
+                    binary = Path(t, "binary")
+                    binary.write_bytes(fake_elf() + flag)
+                    with self.assertRaisesRegex(SystemExit, "test-only identity input"):
+                        b.check_binary(binary)
+
+
 class Stage(unittest.TestCase):
     def test_tree_has_exactly_the_planned_files_and_no_etc(self):
         with tempfile.TemporaryDirectory() as t:

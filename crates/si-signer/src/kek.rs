@@ -1,6 +1,6 @@
 //! Key-encryption key. Production: systemd-creds puts the decrypted credential at
 //! `$CREDENTIALS_DIRECTORY/conet-node-kek` (unit: `LoadCredentialEncrypted=conet-node-kek:...`).
-//! Tests and local networks may pass a file explicitly (flagged insecure by the binary).
+//! The `test-fault` feature enables explicit local fixture files.
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -30,12 +30,18 @@ pub fn systemd_credential_path() -> Option<PathBuf> {
     std::env::var_os("CREDENTIALS_DIRECTORY").map(|d| Path::new(&d).join(CREDENTIAL_NAME))
 }
 
-pub fn load(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, KekError> {
-    let p = match path {
-        Some(p) => p.to_path_buf(),
-        None => systemd_credential_path().ok_or(KekError::NotProvided)?,
-    };
-    let raw = Zeroizing::new(std::fs::read(&p).map_err(KekError::Read)?);
+pub fn load() -> Result<Zeroizing<[u8; 32]>, KekError> {
+    let path = systemd_credential_path().ok_or(KekError::NotProvided)?;
+    read_credential(&path)
+}
+
+#[cfg(feature = "test-fault")]
+pub fn load_test_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, KekError> {
+    read_credential(path)
+}
+
+fn read_credential(path: &Path) -> Result<Zeroizing<[u8; 32]>, KekError> {
+    let raw = Zeroizing::new(std::fs::read(path).map_err(KekError::Read)?);
     parse(&raw)
 }
 

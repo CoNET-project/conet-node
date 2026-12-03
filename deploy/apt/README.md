@@ -262,20 +262,20 @@ the kernel, file system or mount utility cannot provide that view. It does not r
 existing unit or drop-in. Installation may leave the dedicated mount active, but operator startup
 of `conet-node.service` is a separate step.
 
-## Known gap (S7): test-only flags are still in the binaries
+## Test-only inputs in release builds (S7)
 
-`conet-node` still accepts `--insecure-dev-keys` (test keys from the environment) and `conet-signer`
-still accepts `--insecure-kek-file`. Neither unit uses them; each prints a warning at start. They are
-to be removed from release builds (a Cargo feature) before this package goes beyond the pilot.
+The default release builds omit the `conet-node` local key inputs (`--insecure-dev-keys` and its
+companion inputs) and the `conet-signer` explicit local KEK file input (`--insecure-kek-file`).
+The node obtains its identity through the signer's Unix socket. The signer loads the KEK through
+systemd credentials. Each package enables its existing `test-fault` feature for its own test suite.
+For standalone fixture builds, enable that feature explicitly. Build binaries for APT without it,
+including when supplying binaries to `scripts/build_deb.py --bin-dir`. The packager verifies
+the staged ELF bytes and refuses either local identity input.
 
-`conet-signer` also has flags that exist only so tests can point `first-start` at a scratch host:
-`--passwd-file`, `--proc-dir`, `--systemd-creds`, `--systemd-run`, `--ts-home-base`,
-`--ts-root-home`, `--ts-unit-dirs`. **They must never be used on a real node.** The shipped binary
-refuses every one of them ("is a test-only flag; this build refuses it", exit 1); they work only in
-builds made with the `test-fault` feature, which this package turns on for its own tests and no
-release build has. (`--insecure-kek-file` and `--insecure-dev-keys` above are older and are not
-covered by that refusal yet.) After installing, check that the units are exactly the shipped ones and
-carry none of these flags:
+The shipped signer refuses the first-start test overrides `--passwd-file`, `--proc-dir`,
+`--systemd-creds`, `--systemd-run`, `--ts-home-base`, `--ts-root-home`, and `--ts-unit-dirs`
+with exit status 1. After installing, check the unit sources and confirm their arguments contain
+none of the test inputs:
 
 ```sh
 systemctl cat conet-node.service conet-signer.service conet-node-first-start.service \

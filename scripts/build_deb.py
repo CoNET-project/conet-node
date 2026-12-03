@@ -36,6 +36,7 @@ HOMEPAGE = "https://conet.network/"
 DEPENDS = "libc6 (>= 2.43-2ubuntu2.3), libgcc-s1 (>= 16-20260322-1ubuntu1), systemd (>= 255)"
 MAX_GLIBC = (2, 43)
 BINARIES = ("conet-node", "conet-signer")
+TEST_INPUT_MARKERS = (b"--insecure-dev-keys", b"--insecure-kek-file")
 PREVIOUS = "0.0.1+git20261126.ca64f794-1"
 
 
@@ -127,6 +128,8 @@ def check_binary(path):
         raise SystemExit(f"{path}: not a 64-bit x86-64 ELF")
     if max_glibc(data) > MAX_GLIBC:
         raise SystemExit(f"{path}: needs glibc above {MAX_GLIBC}, the Depends floor")
+    if any(marker in data for marker in TEST_INPUT_MARKERS):
+        raise SystemExit(f"{path}: contains a test-only identity input")
     return hashlib.sha256(data).hexdigest(), len(data)
 
 
@@ -211,8 +214,8 @@ def main(argv=None):
     if bin_dir is None:
         subprocess.run(["cargo", "build", "--release", "--locked", "-p", "conet-node", "-p", "si-signer"], check=True, cwd=ROOT)
         bin_dir = ROOT / "target/release"
-    sums = {n: check_binary(Path(bin_dir) / n) for n in BINARIES}
     tree, entries = stage(out, bin_dir, version, ts)
+    sums = {n: check_binary(tree / "usr/lib/conet-node" / n) for n in BINARIES}
     lines = [f"version {version}", f"commit {full}", f"source_date_epoch {ts}"]
     lines += [f"elf {n} sha256 {h} bytes {b}" for n, (h, b) in sums.items()]
     if not a.stage_only:
