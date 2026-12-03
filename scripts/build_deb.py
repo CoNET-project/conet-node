@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -214,16 +215,28 @@ def main(argv=None):
     if bin_dir is None:
         subprocess.run(["cargo", "build", "--release", "--locked", "-p", "conet-node", "-p", "si-signer"], check=True, cwd=ROOT)
         bin_dir = ROOT / "target/release"
-    tree, entries = stage(out, bin_dir, version, ts)
-    sums = {n: check_binary(tree / "usr/lib/conet-node" / n) for n in BINARIES}
-    lines = [f"version {version}", f"commit {full}", f"source_date_epoch {ts}"]
-    lines += [f"elf {n} sha256 {h} bytes {b}" for n, (h, b) in sums.items()]
-    if not a.stage_only:
-        deb = out / f"{PKG}_{version}_{ARCH}.deb"
-        env = dict(os.environ, SOURCE_DATE_EPOCH=str(ts))
-        subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--threads-max=1", "--build", str(tree), str(deb)], check=True, env=env)
-        lines += [f"deb {deb.name} sha256 {sha256_file(deb)} bytes {deb.stat().st_size}"]
-    (out / "BUILD-RECORD.txt").write_text("\n".join(lines) + "\n")
+    # A rejected input or failed package build must leave previous outputs alone.
+    with tempfile.TemporaryDirectory(prefix=".conet-deb-", dir=out) as scratch:
+        pending = Path(scratch)
+        tree, _ = stage(pending, bin_dir, version, ts)
+        sums = {n: check_binary(tree / "usr/lib/conet-node" / n) for n in BINARIES}
+        lines = [f"version {version}", f"commit {full}", f"source_date_epoch {ts}"]
+        lines += [f"elf {n} sha256 {h} bytes {b}" for n, (h, b) in sums.items()]
+        if not a.stage_only:
+            deb = pending / f"{PKG}_{version}_{ARCH}.deb"
+            env = dict(os.environ, SOURCE_DATE_EPOCH=str(ts))
+            subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--threads-max=1", "--build", str(tree), str(deb)], check=True, env=env)
+            lines += [f"deb {deb.name} sha256 {sha256_file(deb)} bytes {deb.stat().st_size}"]
+        record = pending / "BUILD-RECORD.txt"
+        record.write_text("\n".join(lines) + "\n")
+
+        final_tree = out / tree.name
+        if final_tree.exists():
+            shutil.rmtree(final_tree)
+        tree.replace(final_tree)
+        if not a.stage_only:
+            deb.replace(out / deb.name)
+        record.replace(out / record.name)
     print("\n".join(lines))
 
 

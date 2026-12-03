@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_deb as b
@@ -65,6 +66,33 @@ class Binary(unittest.TestCase):
 
 
 class Stage(unittest.TestCase):
+    def test_tool_does_not_replace_previous_outputs_when_binary_is_refused(self):
+        with tempfile.TemporaryDirectory() as t:
+            bins = Path(t, "bin")
+            bins.mkdir()
+            for name in b.BINARIES:
+                (bins / name).write_bytes(fake_elf())
+            out = Path(t, "out")
+            args = ["--bin-dir", str(bins), "--out", str(out), "--allow-dirty"]
+            full = "ff0123456789ff0123456789ff0123456789ff0123"
+            with patch.object(b, "commit_info", return_value=(full, 1_795_801_524, "20261202")):
+                b.main([*args, "--stage-only"])
+                # Model the existing package beside the real staged tree and build record.
+                (out / "conet-node_0.0.1+git20261202.ff012345-1_amd64.deb").write_bytes(
+                    b"previous package"
+                )
+                before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+                (bins / "conet-signer").write_bytes(fake_elf() + b"--insecure-kek-file")
+                with self.assertRaisesRegex(SystemExit, "test-only identity input"):
+                    b.main(args)
+                after = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+            self.assertEqual(before, after)
+            self.assertEqual(
+                sorted(p.name for p in out.iterdir()),
+                ["BUILD-RECORD.txt", "conet-node_0.0.1+git20261202.ff012345-1_amd64.deb", "tree"],
+            )
+
     def test_tree_has_exactly_the_planned_files_and_no_etc(self):
         with tempfile.TemporaryDirectory() as t:
             bins = Path(t, "bin")
