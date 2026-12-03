@@ -1,9 +1,11 @@
 //! One-hop public address discovery over the existing signed and PGP-encrypted node wire.
 use crate::chain::{ChainNode, DEFAULT_NODE_FORWARD_PORT};
 use crate::server::{now_secs, NodeCtx};
+use crate::watcher::MyIpPeers;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +21,9 @@ const REQUEST_WINDOW: u64 = 60;
 const MAX_RECENT_REQUESTS: usize = 8192;
 const MAX_REPLY_BYTES: usize = 512;
 const ATTEMPTS_PER_ROUND: usize = 4;
+// Guardian V6 node IDs for the Rust rollout pilots. Each address and PGP public key
+// comes from the same validated roster as the ordinary peers.
+const PILOT_IDS: [u64; 3] = [179, 571, 250];
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const REFRESH: Duration = Duration::from_secs(120);
@@ -231,7 +236,7 @@ fn http_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Failure {
     Request,
     Transport,
@@ -249,16 +254,19 @@ async fn ask(
     let key = random::<32>();
     let armor = node.pgp_armored.clone();
     let key_id = node.key_id.to_ascii_uppercase();
-    let (request, body) = tokio::task::spawn_blocking(move || {
+    let mut preparation = tokio::task::JoinSet::new();
+    preparation.spawn_blocking(move || {
         let wallet = ephemeral_wallet();
         let request = Question::new(&wallet, key_id, &key);
         let body = request.post_body(&wallet, &armor)?;
         Some((request, body))
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or(Failure::Request)?;
+    });
+    let (request, body) = preparation
+        .join_next()
+        .await
+        .and_then(Result::ok)
+        .flatten()
+        .ok_or(Failure::Request)?;
     let mut response = client
         .post(format!("http://{peer}/post"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -303,49 +311,199 @@ fn public_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Peer<'a> {
+    node: &'a ChainNode,
+    addr: SocketAddr,
+    pilot: bool,
+}
+
+impl Peer<'_> {
+    fn guardian_id(self) -> Option<u64> {
+        self.pilot.then_some(self.node.id)
+    }
+
+    fn candidate_kind(self) -> &'static str {
+        if self.pilot {
+            "pilot_fallback"
+        } else {
+            "ordinary"
+        }
+    }
+}
+
+fn node_addr(node: &ChainNode) -> Option<SocketAddr> {
+    if node
+        .port
+        .is_some_and(|port| port != DEFAULT_NODE_FORWARD_PORT)
+    {
+        return None;
+    }
+    let ip = normalize(node.ip.parse().ok()?);
+    if ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    Some(SocketAddr::new(ip, DEFAULT_NODE_FORWARD_PORT))
+}
+
+struct RoundPeers<'a> {
+    ordinary: Vec<Peer<'a>>,
+    pilots: Vec<Peer<'a>>,
+}
+
 fn select_peers<'a>(
     ctx: &NodeCtx,
-    snapshot: &'a [ChainNode],
+    snapshot: &'a MyIpPeers,
     preferred: Option<&str>,
     offset: &mut usize,
-) -> Vec<(&'a ChainNode, SocketAddr)> {
-    let mut candidates: Vec<_> = snapshot
+) -> RoundPeers<'a> {
+    let is_self = |node: &ChainNode| {
+        node.key_id.eq_ignore_ascii_case(&ctx.key_id)
+            || ctx
+                .old_key_ids
+                .iter()
+                .any(|key| node.key_id.eq_ignore_ascii_case(key))
+    };
+    let self_ips: HashSet<_> = snapshot
+        .nodes
         .iter()
+        .filter(|node| is_self(node))
+        .filter_map(|node| node.ip.parse().ok().map(normalize))
+        .collect();
+    let is_pilot_id = |node: &ChainNode| snapshot.conet_guardian && PILOT_IDS.contains(&node.id);
+    let pilot_addrs: HashSet<_> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| is_pilot_id(node))
+        .filter_map(node_addr)
+        .collect();
+
+    let pilot_keys: HashSet<_> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| is_pilot_id(node))
+        .map(|node| node.key_id.to_ascii_uppercase())
+        .collect();
+
+    let eligible = |node| node_addr(node).filter(|addr| !self_ips.contains(&addr.ip()));
+    let mut pilots = Vec::new();
+    let mut selected_addrs = HashSet::new();
+    let mut selected_keys = HashSet::new();
+    let mut is_new_peer = |node: &ChainNode, addr| {
+        !selected_addrs.contains(&addr)
+            && selected_keys.insert(node.key_id.to_ascii_uppercase())
+            && selected_addrs.insert(addr)
+    };
+    if snapshot.conet_guardian {
+        for id in PILOT_IDS {
+            let mut rows = snapshot.nodes.iter().filter(|node| node.id == id);
+            let Some(node) = rows.next() else { continue };
+            if rows.next().is_some() || is_self(node) {
+                continue;
+            }
+            if let Some(addr) = eligible(node).filter(|addr| public_ipv4(addr.ip()).is_some()) {
+                if is_new_peer(node, addr) {
+                    pilots.push(Peer {
+                        node,
+                        addr,
+                        pilot: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut ordinary: Vec<_> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| !is_self(node) && !is_pilot_id(node))
         .filter_map(|node| {
-            if node.key_id.eq_ignore_ascii_case(&ctx.key_id)
-                || ctx
-                    .old_key_ids
-                    .iter()
-                    .any(|key| node.key_id.eq_ignore_ascii_case(key))
-                || node
-                    .port
-                    .is_some_and(|port| port != DEFAULT_NODE_FORWARD_PORT)
-            {
-                return None;
-            }
-            let ip: IpAddr = node.ip.parse().ok()?;
-            if ip.is_unspecified() || ip.is_multicast() {
-                return None;
-            }
-            Some((node, SocketAddr::new(ip, DEFAULT_NODE_FORWARD_PORT)))
+            let addr = eligible(node)?;
+            (!pilot_addrs.contains(&addr)
+                && !pilot_keys.contains(&node.key_id.to_ascii_uppercase()))
+            .then_some(Peer {
+                node,
+                addr,
+                pilot: false,
+            })
         })
         .collect();
-    let first = candidates
+    let first = ordinary
         .iter()
-        .position(|(node, _)| Some(node.key_id.as_str()) == preferred)
-        .map(|i| candidates.swap_remove(i));
-    candidates.sort_unstable_by_key(|(node, _)| &node.key_id);
-    if !candidates.is_empty() {
-        let rotate = *offset % candidates.len();
-        candidates.rotate_left(rotate);
+        .position(|peer| Some(peer.node.key_id.as_str()) == preferred)
+        .map(|i| ordinary.swap_remove(i));
+    ordinary.sort_unstable_by_key(|peer| &peer.node.key_id);
+    if !ordinary.is_empty() {
+        let rotate = *offset % ordinary.len();
+        ordinary.rotate_left(rotate);
     }
-    *offset = offset.wrapping_add(ATTEMPTS_PER_ROUND - usize::from(first.is_some()));
+    let limit = if pilots.is_empty() {
+        ATTEMPTS_PER_ROUND
+    } else {
+        1
+    };
+    *offset = offset.wrapping_add(limit - usize::from(first.is_some()));
 
-    first
+    let ordinary = first
         .into_iter()
-        .chain(candidates)
-        .take(ATTEMPTS_PER_ROUND)
-        .collect()
+        .chain(ordinary)
+        .filter(|peer| is_new_peer(peer.node, peer.addr))
+        .take(limit)
+        .collect();
+    RoundPeers { ordinary, pilots }
+}
+
+async fn ask_round<'a, F>(
+    peers: RoundPeers<'a>,
+    preferred: &mut Option<String>,
+    query: impl Fn(Peer<'a>) -> F,
+) -> Option<(Ipv4Addr, Peer<'a>)>
+where
+    F: std::future::Future<Output = Result<IpAddr, Failure>>,
+{
+    let observe = |peer: Peer<'a>| {
+        let result = query(peer);
+        async move {
+            let candidate_kind = peer.candidate_kind();
+            let guardian_id = peer.guardian_id();
+            match result.await {
+                Ok(ip) => {
+                    if let Some(ip) = public_ipv4(ip) {
+                        return Some((ip, peer));
+                    }
+                    debug!(
+                        candidate_kind,
+                        guardian_id, "myIpAddress peer observed an address unusable for mining"
+                    );
+                }
+                Err(stage) => debug!(
+                    candidate_kind,
+                    guardian_id,
+                    ?stage,
+                    "myIpAddress attempt unavailable"
+                ),
+            }
+            None
+        }
+    };
+
+    for peer in peers.ordinary {
+        if let Some(result) = observe(peer).await {
+            *preferred = Some(peer.node.key_id.clone());
+            return Some(result);
+        }
+    }
+    // A failed preferred ordinary peer must not take the only ordinary slot indefinitely.
+    *preferred = None;
+
+    // Keep these HTTP futures in this scope so accepting one result drops the other requests.
+    let mut in_flight: FuturesUnordered<_> = peers.pilots.into_iter().map(observe).collect();
+    while let Some(result) = in_flight.next().await {
+        if result.is_some() {
+            return result;
+        }
+    }
+    None
 }
 
 pub(crate) async fn discover(ctx: Arc<NodeCtx>) {
@@ -367,30 +525,23 @@ pub(crate) async fn discover(ctx: Arc<NodeCtx>) {
             .expect("nodes for IP discovery")
             .clone();
         let candidates = select_peers(&ctx, &snapshot, preferred.as_deref(), &mut offset);
-        let mut observed = None;
-        for (node, peer) in candidates {
-            match ask(&client, peer, node).await {
-                Ok(ip) => {
-                    preferred = Some(node.key_id.clone());
-                    if let Some(ip) = public_ipv4(ip) {
-                        observed = Some(ip);
-                        break;
-                    }
-                    debug!("myIpAddress peer observed an address unusable for mining");
-                }
-                Err(stage) => debug!(?stage, "myIpAddress attempt unavailable"),
-            }
-        }
-        if let Some(ip) = observed {
+        let observed = ask_round(candidates, &mut preferred, |peer| {
+            ask(&client, peer.addr, peer.node)
+        })
+        .await;
+        if let Some((ip, peer)) = observed {
             let prior = ctx.my_ip_address.current();
             ctx.my_ip_address.record(ip);
             let registered_endpoint_mismatch = snapshot
+                .nodes
                 .iter()
                 .find(|node| node.key_id.eq_ignore_ascii_case(&ctx.key_id))
                 .and_then(|node| node.ip.parse().ok())
                 .map(|registered| normalize(registered) != IpAddr::V4(ip));
             if prior != Some(ip) || prior_mismatch != registered_endpoint_mismatch {
                 info!(
+                    candidate_kind = peer.candidate_kind(),
+                    guardian_id = peer.guardian_id(),
                     ?registered_endpoint_mismatch,
                     "myIpAddress confirmed a public IPv4"
                 );
@@ -580,46 +731,244 @@ mod tests {
         server.abort();
     }
 
+    fn test_record(own: &ChainNode, id: u64, key: &str, ip: &str) -> ChainNode {
+        ChainNode {
+            id,
+            key_id: key.into(),
+            ip: ip.into(),
+            ..own.clone()
+        }
+    }
+
     #[test]
     fn candidate_batches_rotate_to_include_new_peers() {
         let (mut ctx, own) = node();
         ctx.old_key_ids = vec!["ALIAS".into()];
-        let mut snapshot = vec![own.clone()];
+        let mut nodes = vec![own.clone()];
         for i in 0..10 {
-            snapshot.push(ChainNode {
-                key_id: format!("OLD-{i}"),
-                ..own.clone()
-            });
+            nodes.push(test_record(
+                &own,
+                i,
+                &format!("OLD-{i}"),
+                &format!("127.0.0.{}", i + 10),
+            ));
         }
-        snapshot.push(ChainNode {
-            key_id: "ALIAS".into(),
-            ..own.clone()
-        });
-        snapshot.push(ChainNode {
-            key_id: "NOT-HTTP-80".into(),
-            port: Some(8080),
-            ..own.clone()
-        });
+        nodes.push(test_record(&own, 12, "ALIAS", "127.0.0.2"));
+        let mut wrong_port = test_record(&own, 13, "NOT-HTTP-80", "127.0.0.3");
+        wrong_port.port = Some(8080);
+        nodes.push(wrong_port);
+        nodes.push(test_record(&own, 14, "NEW", "127.0.0.40"));
+
+        let snapshot = MyIpPeers {
+            nodes: nodes.into(),
+            conet_guardian: false,
+        };
         let mut offset = 0;
         let first = select_peers(&ctx, &snapshot, Some("OLD-9"), &mut offset);
-        assert_eq!(first.len(), ATTEMPTS_PER_ROUND);
-        assert_eq!(first[0].0.key_id, "OLD-9");
-        assert!(first
-            .iter()
-            .all(|(node, addr)| node.key_id.starts_with("OLD-") && addr.port() == 80));
-        snapshot.push(ChainNode {
-            key_id: "NEW".into(),
-            ..own
-        });
+        assert_eq!(first.ordinary.len(), ATTEMPTS_PER_ROUND);
+        assert_eq!(first.ordinary[0].node.key_id, "OLD-9");
+        assert!(first.ordinary.iter().all(|peer| peer.addr.port() == 80));
+        assert!(first.pilots.is_empty());
 
         let mut visited = HashSet::new();
         for _ in 0..4 {
             let peers = select_peers(&ctx, &snapshot, Some("OLD-9"), &mut offset);
-            assert_eq!(peers.len(), ATTEMPTS_PER_ROUND);
-            visited.extend(peers.into_iter().map(|(node, _)| node.key_id.as_str()));
+            assert_eq!(peers.ordinary.len(), ATTEMPTS_PER_ROUND);
+            visited.extend(
+                peers
+                    .ordinary
+                    .into_iter()
+                    .map(|peer| peer.node.key_id.as_str()),
+            );
         }
         assert_eq!(visited.len(), 11);
         assert!(visited.contains("NEW"));
+    }
+
+    #[test]
+    fn official_pilots_exclude_self_aliases_duplicate_addresses_and_ambiguous_rows() {
+        let (mut ctx, own) = node();
+        ctx.old_key_ids = vec!["OLD-SELF".into()];
+        let mut snapshot = MyIpPeers {
+            nodes: vec![
+                test_record(&own, 179, &own.key_id.to_ascii_lowercase(), "11.1.0.1"),
+                test_record(&own, 571, "P571", "11.1.0.2"),
+                test_record(&own, 250, "P250", "::ffff:11.1.0.2"),
+                test_record(&own, 90, "ALIAS-P571", "11.1.0.2"),
+                test_record(&own, 95, "p571", "11.1.0.8"),
+                test_record(&own, 91, "ALIAS-SELF", "::ffff:11.1.0.1"),
+                test_record(&own, 92, "old-self", "11.1.0.3"),
+                test_record(&own, 93, "ALIAS-OLD-SELF", "11.1.0.3"),
+                test_record(&own, 94, "ORDINARY", "11.1.0.4"),
+            ]
+            .into(),
+            conet_guardian: true,
+        };
+        let peers = select_peers(&ctx, &snapshot, Some("ALIAS-P571"), &mut 0);
+        assert_eq!(peers.ordinary.len(), 1);
+        assert_eq!(peers.ordinary[0].node.key_id, "ORDINARY");
+        assert_eq!(
+            peers
+                .pilots
+                .iter()
+                .map(|peer| peer.guardian_id())
+                .collect::<Vec<_>>(),
+            vec![Some(571)]
+        );
+
+        snapshot.conet_guardian = false;
+        let peers = select_peers(&ctx, &snapshot, Some("P250"), &mut 0);
+        assert!(peers.pilots.is_empty());
+        assert_eq!(peers.ordinary[0].node.key_id, "P250");
+        assert_eq!(peers.ordinary.len(), 3);
+
+        snapshot.conet_guardian = true;
+        snapshot.nodes = vec![
+            test_record(&own, 179, "DUPLICATE-A", "11.1.0.5"),
+            test_record(&own, 179, "DUPLICATE-B", "11.1.0.6"),
+            test_record(&own, 571, "BAD-PUBLIC-IP", "127.0.0.1"),
+            test_record(&own, 94, "ORDINARY", "11.1.0.4"),
+        ]
+        .into();
+        let peers = select_peers(&ctx, &snapshot, Some("DUPLICATE-A"), &mut 0);
+        assert!(peers.pilots.is_empty());
+        assert_eq!(peers.ordinary.len(), 1);
+        assert_eq!(peers.ordinary[0].node.key_id, "ORDINARY");
+    }
+
+    fn pilot_snapshot(own: &ChainNode) -> MyIpPeers {
+        MyIpPeers {
+            nodes: vec![
+                test_record(own, 20, "OLD-ENTRY", "11.2.0.1"),
+                test_record(own, 21, "ORDINARY", "11.2.0.2"),
+                test_record(own, 179, "P179", "11.2.0.3"),
+                test_record(own, 571, "P571", "11.2.0.4"),
+                test_record(own, 250, "P250", "11.2.0.5"),
+            ]
+            .into(),
+            conet_guardian: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_success_skips_every_pilot() {
+        let (ctx, own) = node();
+        let snapshot = pilot_snapshot(&own);
+        let mut preferred = Some("ORDINARY".into());
+        let peers = select_peers(&ctx, &snapshot, preferred.as_deref(), &mut 0);
+        assert_eq!(peers.ordinary.len(), 1);
+        assert_eq!(peers.pilots.len(), 3);
+        let answer = "8.8.8.8".parse::<Ipv4Addr>().unwrap();
+        let result = ask_round(peers, &mut preferred, |peer| async move {
+            assert_eq!(peer.node.id, 21);
+            Ok(answer.into())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.0, answer);
+        assert_eq!(result.1.guardian_id(), None);
+        assert_eq!(preferred.as_deref(), Some("ORDINARY"));
+    }
+
+    #[tokio::test]
+    async fn unusable_ordinary_races_three_pilots_and_cancels_the_pending_peer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::{Barrier, Notify};
+
+        struct MarkCancelled<'a>(&'a AtomicBool);
+        impl Drop for MarkCancelled<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let (ctx, own) = node();
+        let snapshot = pilot_snapshot(&own);
+        let answer = "8.8.8.8".parse::<Ipv4Addr>().unwrap();
+        for ordinary_failure in [
+            Err(Failure::UnsupportedOrRefused),
+            Err(Failure::InvalidReceipt),
+            Err(Failure::Timeout),
+            Ok("10.0.0.1".parse().unwrap()),
+        ] {
+            let ordinary_failure = &ordinary_failure;
+            let mut preferred = Some("OLD-ENTRY".into());
+            let peers = select_peers(&ctx, &snapshot, preferred.as_deref(), &mut 0);
+            let ordinary_attempted = AtomicBool::default();
+            let cancelled = AtomicBool::default();
+            let started = Barrier::new(3);
+            let unusable = Notify::new();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                ask_round(peers, &mut preferred, |peer| {
+                    let (ordinary_attempted, cancelled, started, unusable) =
+                        (&ordinary_attempted, &cancelled, &started, &unusable);
+                    async move {
+                        let peer = peer.node;
+                        if peer.id == 20 {
+                            ordinary_attempted.store(true, Ordering::Relaxed);
+                            return *ordinary_failure;
+                        }
+                        assert!(ordinary_attempted.load(Ordering::Relaxed));
+                        let _cancelled = (peer.id == 179).then(|| MarkCancelled(cancelled));
+                        started.wait().await;
+                        match peer.id {
+                            179 => std::future::pending().await,
+                            571 => {
+                                unusable.notify_one();
+                                Ok("127.0.0.1".parse().unwrap())
+                            }
+                            250 => {
+                                unusable.notified().await;
+                                Ok(answer.into())
+                            }
+                            _ => panic!("unexpected candidate"),
+                        }
+                    }
+                }),
+            )
+            .await
+            .expect("fallback must not wait for unanswered pilot")
+            .unwrap();
+            assert_eq!(result.0, answer);
+            assert_eq!(result.1.guardian_id(), Some(250));
+            assert!(cancelled.load(Ordering::Relaxed));
+            assert_eq!(preferred, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn all_failed_attempts_do_not_create_an_observation() {
+        let (ctx, own) = node();
+        let snapshot = pilot_snapshot(&own);
+        let mut preferred = Some("OLD-ENTRY".into());
+        let mut offset = 1;
+        let peers = select_peers(&ctx, &snapshot, preferred.as_deref(), &mut offset);
+        let tried = Mutex::new(HashSet::new());
+        let result = ask_round(peers, &mut preferred, |peer| {
+            let tried = &tried;
+            async move {
+                assert!(tried.lock().unwrap().insert(peer.node.id));
+                match peer.node.id {
+                    20 => Err(Failure::UnsupportedOrRefused),
+                    179 => Err(Failure::Timeout),
+                    571 => Err(Failure::InvalidReceipt),
+                    250 => Ok("2001:db8::1".parse().unwrap()),
+                    _ => panic!("unexpected candidate"),
+                }
+            }
+        })
+        .await;
+        assert!(result.is_none());
+        assert_eq!(
+            tried.into_inner().unwrap(),
+            HashSet::from([20, 179, 571, 250])
+        );
+        assert!(ctx.my_ip_address.current().is_none());
+
+        assert_eq!(preferred, None);
+        let next = select_peers(&ctx, &snapshot, preferred.as_deref(), &mut offset);
+        assert_eq!(next.ordinary[0].node.key_id, "ORDINARY");
     }
 
     #[tokio::test]

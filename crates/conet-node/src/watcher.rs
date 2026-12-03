@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Clone, Debug)]
 pub struct WatchOpts {
@@ -39,7 +39,13 @@ impl Default for WatchOpts {
 pub struct ChainState {
     pub block: AtomicU64,
     /// Last node roster accepted by the watcher, including validated public certificates.
-    pub(crate) my_ip_peers: RwLock<Arc<[ChainNode]>>,
+    pub(crate) my_ip_peers: RwLock<MyIpPeers>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MyIpPeers {
+    pub(crate) nodes: Arc<[ChainNode]>,
+    pub(crate) conet_guardian: bool,
 }
 
 fn rand_below(max: Duration) -> Duration {
@@ -105,6 +111,16 @@ fn needs_refresh(
             .unwrap_or(true)
 }
 
+async fn conet_guardian(source: &dyn NodeSource) -> Option<bool> {
+    match source.is_conet_guardian().await {
+        Ok(confirmed) => Some(confirmed),
+        Err(_) => {
+            debug!("CoNET Guardian namespace unavailable for myIpAddress pilots");
+            None
+        }
+    }
+}
+
 pub async fn run(
     source: Arc<dyn NodeSource>,
     routes: Arc<RouteTable>,
@@ -112,6 +128,7 @@ pub async fn run(
     opts: WatchOpts,
 ) {
     let mut applied: Option<(String, Instant)> = None;
+    let mut guardian_pending = false;
     let mut backoff = Duration::from_secs(15);
     loop {
         match source.version().await {
@@ -136,8 +153,13 @@ pub async fn run(
                                     block,
                                     "node table applied"
                                 );
+                                let guardian = conet_guardian(source.as_ref()).await;
+                                guardian_pending = guardian.is_none();
                                 *chain.my_ip_peers.write().expect("nodes for IP discovery") =
-                                    snap.nodes.into();
+                                    MyIpPeers {
+                                        nodes: snap.nodes.into(),
+                                        conet_guardian: guardian == Some(true),
+                                    };
                                 applied = Some((snap.version, Instant::now()));
                             } else {
                                 invalidate_wallet_snapshot(&routes, &mut applied);
@@ -151,6 +173,16 @@ pub async fn run(
                             backoff = (backoff * 2).min(Duration::from_secs(900));
                             continue;
                         }
+                    }
+                } else if guardian_pending {
+                    // Retry a transient chain-ID failure without re-reading an unchanged roster.
+                    if let Some(confirmed) = conet_guardian(source.as_ref()).await {
+                        chain
+                            .my_ip_peers
+                            .write()
+                            .expect("nodes for IP discovery")
+                            .conet_guardian = confirmed;
+                        guardian_pending = false;
                     }
                 }
                 tokio::time::sleep(opts.poll).await;
@@ -182,6 +214,87 @@ mod tests {
             mailbox: true,
             wallet: wallet.map(str::to_string),
         }
+    }
+
+    #[tokio::test]
+    async fn guardian_chain_id_can_recover_without_a_roster_version_change() {
+        use crate::chain::{BoxFut, ChainError};
+
+        #[derive(Default)]
+        struct Source {
+            reads: AtomicU64,
+            chain_id_calls: AtomicU64,
+            allow_confirmation: std::sync::atomic::AtomicBool,
+        }
+
+        impl NodeSource for Source {
+            fn version(&self) -> BoxFut<'_, Result<(String, u64), ChainError>> {
+                Box::pin(async { Ok(("v1".into(), 10)) })
+            }
+
+            fn read(&self, block: u64) -> BoxFut<'_, Result<TableSnapshot, ChainError>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    Ok(TableSnapshot {
+                        version: "v1".into(),
+                        block,
+                        nodes: vec![node("A1B2", None)],
+                        rejected: 0,
+                        lists_all_active: false,
+                    })
+                })
+            }
+
+            fn is_conet_guardian(&self) -> BoxFut<'_, Result<bool, ChainError>> {
+                self.chain_id_calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {
+                    if self.allow_confirmation.load(Ordering::Relaxed) {
+                        Ok(true)
+                    } else {
+                        Err(ChainError("test RPC unavailable".into()))
+                    }
+                })
+            }
+        }
+
+        let source = Arc::new(Source::default());
+        let routes = Arc::new(RouteTable::new("own", Duration::from_secs(60)));
+        let chain = Arc::new(ChainState::default());
+        let task = tokio::spawn(run(
+            source.clone(),
+            routes,
+            chain.clone(),
+            WatchOpts {
+                poll: Duration::from_millis(5),
+                jitter: Duration::ZERO,
+                ..WatchOpts::default()
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let peers = chain.my_ip_peers.read().unwrap().clone();
+                if !peers.nodes.is_empty() {
+                    assert!(!peers.conet_guardian);
+                    assert_eq!(peers.nodes[0].key_id, "A1B2");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            source.allow_confirmation.store(true, Ordering::Relaxed);
+            loop {
+                let peers = chain.my_ip_peers.read().unwrap().clone();
+                if peers.conet_guardian {
+                    assert_eq!(peers.nodes[0].key_id, "A1B2");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+        assert!(source.chain_id_calls.load(Ordering::Relaxed) >= 2);
+        task.abort();
     }
 
     #[test]

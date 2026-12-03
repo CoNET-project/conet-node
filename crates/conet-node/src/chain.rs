@@ -271,6 +271,12 @@ pub trait NodeSource: Send + Sync {
     fn version(&self) -> BoxFut<'_, Result<(String, u64), ChainError>>;
     /// Full read pinned to `block`; must fail rather than return a partial table.
     fn read(&self, block: u64) -> BoxFut<'_, Result<TableSnapshot, ChainError>>;
+
+    /// Whether node IDs are in the CoNET mainnet Guardian V6 namespace. Other sources'
+    /// numerically identical IDs must not select the Guardian discovery pilots.
+    fn is_conet_guardian(&self) -> BoxFut<'_, Result<bool, ChainError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 pub struct GuardianV6 {
@@ -338,6 +344,13 @@ pub fn check_row(id: u64, pgp_b64: &str, declared: &str, ip: &str) -> Option<Cha
 }
 
 impl NodeSource for GuardianV6 {
+    fn is_conet_guardian(&self) -> BoxFut<'_, Result<bool, ChainError>> {
+        Box::pin(async move {
+            Ok(self.address.eq_ignore_ascii_case(GUARDIAN_NODES_INFO_V6)
+                && self.rpc.chain_id().await? == CONET_CHAIN_ID)
+        })
+    }
+
     fn version(&self) -> BoxFut<'_, Result<(String, u64), ChainError>> {
         Box::pin(async move {
             let head = self.rpc.block_number().await?;
@@ -516,6 +529,43 @@ impl UserRoutes for AddressPgp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn conet_guardian_pilots_require_the_official_contract_and_chain() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = Rpc::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let task = tokio::spawn(async move {
+            for result in [json!("0x36ca6"), json!("0x1"), Value::Null] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = crate::http::read_request(&mut stream, &Default::default())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request.body).unwrap()["method"],
+                    "eth_chainId"
+                );
+                let body = json!({"jsonrpc":"2.0","id":1,"result":result}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut alternate = GuardianV6::new(rpc.clone());
+        alternate.address = ADDRESS_PGP.into();
+        assert!(!alternate.is_conet_guardian().await.unwrap());
+        let nr2 = crate::nr2::Nr2Source::new(rpc.clone(), ADDRESS_PGP, ADDRESS_PGP);
+        assert!(!nr2.is_conet_guardian().await.unwrap());
+        let canonical = GuardianV6::new(rpc);
+        assert!(canonical.is_conet_guardian().await.unwrap());
+        assert!(!canonical.is_conet_guardian().await.unwrap());
+        assert!(canonical.is_conet_guardian().await.is_err());
+        task.await.unwrap();
+    }
 
     #[test]
     fn rpc_quantity_requires_a_typed_canonical_value_and_preserves_zero() {
