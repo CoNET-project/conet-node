@@ -226,6 +226,39 @@ By default the node listens on `[::]:80` and `[::]:443`, dual-stack while `net.i
 HTTPS gets its certificate in-process (ACME TLS-ALPN-01 on 443) for `{routeKeyID}.conet.network`; the
 first issuance happens at the first start, and a restart reuses the cache in `/var/lib/conet-node/acme`.
 
+## /healthz certificate fields
+
+`GET http://127.0.0.1:9180/healthz` (the `--health-listen` address; `127.0.0.1:9180` by default)
+returns `200` whenever the endpoint answers. Certificate state is reported, not enforced, so a
+`200` alone does not mean the certificate is healthy: read the fields below. The line is
+`ok <version> nodes=… listens=… mailbox_damaged=… mailbox_read_errors=… ` followed by the
+certificate fields.
+
+| Field | Meaning | Normal value |
+|---|---|---|
+| `cert` | Certificate source in use: `alpn` (in-process TLS-ALPN-01), `dns01`, `static`, or `none` (no HTTPS listener) | `alpn` or `dns01` on an HTTPS node |
+| `cert_not_after` | Expiry of the certificate being served (UTC); `unknown` when not known | A future date |
+| `cert_days_left` | Whole days to expiry, rounded down; negative after expiry; `unknown` when not known | Above 14 |
+| `cert_renew_at` | When renewal starts, two-thirds into the certificate lifetime; `unknown` when not known | A future date |
+| `cert_renew` | `ok` before the renewal point; `due` after it with no failed order yet; `retrying` after one or more failed orders in a row; `none` without a certificate | `ok` |
+| `cert_failures` | Failed orders in a row in this process; a success resets it to 0 | `0` |
+| `cert_last_ok` | Last successful issuance in this process (UTC); `never` until one happens after a start | A recent time, or `never` after a restart (information only, not an alert) |
+| `cert_last_error` | Closed class of the last failed order: `acme_error`, `bad_order`, `bad_auth`, `too_many_auth_attempts`, `processing_timeout` or `csr_error`; `none` after a success | `none` |
+| `cert_alert` | `expired` when no days are left; `renew_failing` after 3 failed orders in a row, or when renewal is more than one day overdue; `expiring` at 14 days or fewer; otherwise `none` | `none` |
+| `acme_task` | `running`, or `stopped` when the renewal task has ended | `running` |
+
+Certificate cache write failures are not shown on `/healthz`. A failed write of the certificate
+cache under `/var/lib/conet-node/acme` appears only in the service log, so check the log as well.
+
+On-site check after an upgrade:
+
+1. `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9180/healthz` prints `200`.
+2. `curl -sS http://127.0.0.1:9180/healthz` includes the fields `cert_not_after=`, `cert_renew=`,
+   `cert_alert=` and `cert_failures=`.
+3. The same response shows `cert_alert=none` and `cert_failures=0`.
+4. `journalctl -u conet-node` shows no certificate cache write error for the upgrade window, since
+   `/healthz` does not report it.
+
 ## Taking over from a CoNET-SI (TS) node
 
 Run the deployment CLI from the approved source checkout on the target Linux host. Use the
