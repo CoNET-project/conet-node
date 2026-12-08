@@ -379,7 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One TLS crypto backend for the whole process (several may be compiled in through deps).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(conet_node::logging::env_filter())
         .init();
     let listen = arg("--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
     let (decryptor, wallet, notices, key_id, old_key_ids) = keys()?;
@@ -596,6 +596,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cache: cache()?,
                     contact: arg("--acme-contact").into_iter().collect(),
                     production: !staging,
+                    // Same flags as DNS-01; unset in the production unit, so Let's Encrypt is used.
+                    directory: arg("--acme-directory"),
+                    directory_root: arg("--acme-directory-root").map(Into::into),
                 },
                 AcmeMode::Dns01 => {
                     // The daemon derives the TXT name from the key ID, so no --tls-domain here.

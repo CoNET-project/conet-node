@@ -5,6 +5,7 @@
 //! The certificate key is made and kept here; the daemon never sees it. The node only asks the
 //! daemon, with a wallet-signed request (`si_proto::acme::dns01_text`, signed by the signer
 //! process), to set or delete `_acme-challenge.{keyId}.conet.network`.
+use crate::cert_status::{CertStatus, FailureClass};
 use crate::server::NodeCtx;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
@@ -55,7 +56,7 @@ pub struct Dns01Opts {
     pub cache: PathBuf,
     pub contact: Vec<String>,
     pub directory: String,
-    /// Extra root for the ACME server's own HTTPS (test servers such as Pebble only).
+    /// Extra root for the ACME server's own HTTPS (test servers only).
     pub directory_root: Option<PathBuf>,
     /// Base URL of the DNS daemon; requests go to `{daemon}/acme/dns01`.
     pub daemon: String,
@@ -380,9 +381,21 @@ pub async fn issue(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Issued, Strin
 /// Keep `slot` filled: serve the cached certificate, issue when missing, renew before expiry,
 /// back off on failure (1 min doubling to 6 h).
 pub async fn run(opts: Dns01Opts, daemon: DnsDaemon, slot: Arc<CertSlot>) {
+    run_with_status(opts, daemon, slot, Arc::new(CertStatus::default())).await
+}
+
+/// `run`, also keeping `status` (dates, renewal state) current for `/healthz` and the logs.
+pub async fn run_with_status(
+    opts: Dns01Opts,
+    daemon: DnsDaemon,
+    slot: Arc<CertSlot>,
+    status: Arc<CertStatus>,
+) {
+    let renew_before = opts.renew_before.as_secs() as i64;
     let mut not_after = match load_cached(&opts) {
         Some(c) => {
             slot.set(c.key);
+            status.set_window(c.not_after, c.not_after - renew_before);
             info!(domain = %opts.domain, "acme dns-01: cached certificate loaded");
             c.not_after
         }
@@ -390,7 +403,7 @@ pub async fn run(opts: Dns01Opts, daemon: DnsDaemon, slot: Arc<CertSlot>) {
     };
     let mut backoff = Duration::from_secs(60);
     loop {
-        let renew_at = not_after - opts.renew_before.as_secs() as i64;
+        let renew_at = not_after - renew_before;
         let wait = renew_at - now_secs();
         if wait > 0 {
             tokio::time::sleep(Duration::from_secs(wait.min(12 * 3600) as u64)).await;
@@ -400,11 +413,14 @@ pub async fn run(opts: Dns01Opts, daemon: DnsDaemon, slot: Arc<CertSlot>) {
             Ok(c) => {
                 info!(domain = %opts.domain, not_after = c.not_after, "acme dns-01: certificate issued");
                 not_after = c.not_after;
+                status.renewed(now_secs());
+                status.set_window(c.not_after, c.not_after - renew_before);
                 slot.set(c.key);
                 backoff = Duration::from_secs(60);
             }
             Err(e) => {
-                warn!(%e, retry_in = backoff.as_secs(), "acme dns-01");
+                let n = status.failed(FailureClass::AcmeError);
+                warn!(%e, consecutive_failures = n, retry_in = backoff.as_secs(), "acme dns-01");
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(6 * 3600));
             }

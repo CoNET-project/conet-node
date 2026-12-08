@@ -65,6 +65,8 @@ pub struct NodeCtx {
     pub(crate) my_ip_address: crate::my_ip_address::Discovery,
     /// `--evidence-log`: node-side delivery evidence rows. None = off (default).
     pub evidence: Option<Arc<crate::evidence::EvidenceLog>>,
+    /// Certificate dates and renewal state for `/healthz` and the ACME logs.
+    pub cert_status: Arc<crate::cert_status::CertStatus>,
 }
 
 impl NodeCtx {
@@ -107,6 +109,7 @@ impl NodeCtx {
             mining_liveness: Arc::new(crate::mining_liveness::MiningLiveness::default()),
             my_ip_address: crate::my_ip_address::Discovery::default(),
             evidence: None,
+            cert_status: Arc::new(crate::cert_status::CertStatus::default()),
         }
     }
 
@@ -519,7 +522,9 @@ async fn forward(
 }
 
 /// Local health endpoint for the updater and boot guard. Bind it to 127.0.0.1 only.
-/// `GET /healthz` → `ok <version> nodes=<n> listens=<n> mailbox_damaged=<rows> mailbox_read_errors=<n>`; anything else → 404.
+/// `GET /healthz` → `ok <version> nodes=<n> listens=<n> mailbox_damaged=<rows> mailbox_read_errors=<n>`
+/// followed by the certificate fields (`cert=… cert_not_after=… acme_task=…`, see `cert_status`);
+/// anything else → 404. Always 200 for `/healthz`: the certificate state is reported, not enforced.
 pub async fn serve_health(listener: TcpListener, ctx: Arc<NodeCtx>) -> std::io::Result<()> {
     loop {
         let (mut s, _) = listener.accept().await?;
@@ -534,13 +539,15 @@ pub async fn serve_health(listener: TcpListener, ctx: Arc<NodeCtx>) -> std::io::
             };
             let body = if req.method == "GET" && req.path == "/healthz" {
                 let store = ctx.mailbox.store.health();
+                let cert = ctx.cert_status.render(crate::cert_status::unix_now());
                 http::ok_200(&format!(
-                    "ok {} nodes={} listens={} mailbox_damaged={} mailbox_read_errors={}",
+                    "ok {} nodes={} listens={} mailbox_damaged={} mailbox_read_errors={} {}",
                     env!("CARGO_PKG_VERSION"),
                     ctx.routes.node_count(),
                     ctx.mailbox.listener_count(),
                     store.damaged_rows,
-                    store.read_errors
+                    store.read_errors,
+                    cert
                 ))
             } else {
                 http::not_found()

@@ -2,27 +2,22 @@
 //! DNS), with a mock DNS daemon that checks the node's signed requests. No real DNS and no real
 //! CA are touched. Needs `PEBBLE_BIN` and `PEBBLE_CHALLTESTSRV_BIN`; skipped without them
 //! (CI installs both).
+#[allow(dead_code)]
+mod common;
+
+use common::pebble::{bins, client, start, Pebble};
 use conet_node::acme_dns::{
     self, issue, load_cached, verify_dns01_request, CertSlot, Dns01Opts, DnsDaemon,
 };
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use serde_json::Value;
 use si_crypto::eth::EthKey;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const KEY_ID: &str = "C0FFEE0123456789";
-
-fn bins() -> Option<(PathBuf, PathBuf)> {
-    Some((
-        std::env::var_os("PEBBLE_BIN")?.into(),
-        std::env::var_os("PEBBLE_CHALLTESTSRV_BIN")?.into(),
-    ))
-}
 
 fn golden() -> Value {
     let p = concat!(
@@ -34,119 +29,6 @@ fn golden() -> Value {
 
 fn wallet(n: &str) -> EthKey {
     EthKey::from_hex(golden()["wallets"][n]["privateKey"].as_str().unwrap()).unwrap()
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-struct Kids(Vec<Child>);
-impl Drop for Kids {
-    fn drop(&mut self) {
-        for c in &mut self.0 {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-struct Pebble {
-    _kids: Kids,
-    directory: String,
-    ca_pem: PathBuf,
-    management: String,
-    chall_mgmt: String,
-}
-
-/// Test PKI for Pebble's own HTTPS, then Pebble and the mock DNS.
-async fn start(dir: &Path, pebble: &Path, chall: &Path) -> Pebble {
-    let ca_key = KeyPair::generate().unwrap();
-    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca.distinguished_name
-        .push(DnType::CommonName, "pebble test root");
-    let ca_cert = ca.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::new(ca, ca_key);
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-        .unwrap()
-        .signed_by(&leaf_key, &issuer)
-        .unwrap();
-    let ca_pem = dir.join("ca.pem");
-    std::fs::write(&ca_pem, ca_cert.pem()).unwrap();
-    std::fs::write(dir.join("leaf.pem"), leaf.pem()).unwrap();
-    std::fs::write(dir.join("leaf.key"), leaf_key.serialize_pem()).unwrap();
-
-    let (acme, mgmt, dns, chall_mgmt) = (free_port(), free_port(), free_port(), free_port());
-    let cfg = serde_json::json!({"pebble": {
-        "listenAddress": format!("127.0.0.1:{acme}"),
-        "managementListenAddress": format!("127.0.0.1:{mgmt}"),
-        "certificate": dir.join("leaf.pem"),
-        "privateKey": dir.join("leaf.key"),
-        "httpPort": free_port(),
-        "tlsPort": free_port(),
-        "ocspResponderURL": "",
-        "externalAccountBindingRequired": false
-    }});
-    std::fs::write(dir.join("pebble.json"), cfg.to_string()).unwrap();
-    let quiet = || Stdio::null();
-    let c = Command::new(chall)
-        .args([
-            "-dnsserver",
-            &format!("127.0.0.1:{dns}"),
-            "-management",
-            &format!("127.0.0.1:{chall_mgmt}"),
-            "-http01",
-            "",
-            "-https01",
-            "",
-            "-tlsalpn01",
-            "",
-            "-doh",
-            "",
-        ])
-        .stdout(quiet())
-        .stderr(quiet())
-        .spawn()
-        .unwrap();
-    let p = Command::new(pebble)
-        .args(["-config"])
-        .arg(dir.join("pebble.json"))
-        .args(["-dnsserver", &format!("127.0.0.1:{dns}")])
-        .env("PEBBLE_VA_NOSLEEP", "1")
-        .env("PEBBLE_WFE_NONCEREJECT", "0")
-        .stdout(quiet())
-        .stderr(quiet())
-        .spawn()
-        .unwrap();
-    let kids = Kids(vec![c, p]);
-    let http = client(&ca_pem);
-    let directory = format!("https://127.0.0.1:{acme}/dir");
-    for _ in 0..100 {
-        if http.get(&directory).send().await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Pebble {
-        _kids: kids,
-        directory,
-        ca_pem,
-        management: format!("https://127.0.0.1:{mgmt}"),
-        chall_mgmt: format!("http://127.0.0.1:{chall_mgmt}"),
-    }
-}
-
-fn client(ca_pem: &Path) -> reqwest::Client {
-    let ca = reqwest::Certificate::from_pem(&std::fs::read(ca_pem).unwrap()).unwrap();
-    reqwest::Client::builder()
-        .tls_certs_only([ca])
-        .build()
-        .unwrap()
 }
 
 /// Mock DNS daemon: checks each signed request, requires `expect_wallet` for `KEY_ID`, then

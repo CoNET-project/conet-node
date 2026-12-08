@@ -1,6 +1,9 @@
 //! A minimal local JSON-RPC over HTTP for read-layer tests: `answer(method, params)` gives the
 //! `result` of each request; an answer `{"__rpc_error": {...}}` is sent as the JSON-RPC `error`
 //! instead (e.g. a revert with its data). Test data only; binds 127.0.0.1 on a free port.
+#[allow(dead_code)]
+pub mod pebble;
+
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
