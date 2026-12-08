@@ -262,6 +262,71 @@ the kernel, file system or mount utility cannot provide that view. It does not r
 existing unit or drop-in. Installation may leave the dedicated mount active, but operator startup
 of `conet-node.service` is a separate step.
 
+## Retiring residual certbot and capping journald
+
+A host taken over from a CoNET-SI (TS) node can still carry certbot from the TS era: the deb
+`certbot.timer`, the snap `certbot.renew` service, and `/etc/cron.d/certbot`. conet-node does not
+use certbot. Its certificate is issued in-process (TLS-ALPN-01) and kept under
+`/var/lib/conet-node/acme`, so these timers only add noise and spend Let's Encrypt quota. Neither
+subcommand touches the certificate files, `/etc/letsencrypt`, the conet-node configuration or its
+units, and neither restarts conet-node.
+
+Both subcommands are dry runs unless `--apply` is given. `--check` (the default) prints the state
+and the planned changes and changes nothing. It exits 0 when nothing is left to do and 3 when a
+change is pending.
+
+```sh
+sudo python3 scripts/deploy_apt.py certbot-retire                # dry run (default)
+sudo python3 scripts/deploy_apt.py certbot-retire --apply
+sudo python3 scripts/deploy_apt.py certbot-retire --restore
+sudo python3 scripts/deploy_apt.py journald-limit                # dry run (default)
+sudo python3 scripts/deploy_apt.py journald-limit --apply
+sudo python3 scripts/deploy_apt.py journald-limit --restore
+```
+
+`certbot-retire --apply` refuses before making any change when:
+
+- a file under `/etc` outside `/etc/letsencrypt` mentions `letsencrypt/live`, or a file in `/etc`
+  cannot be read (the scan prints file names only, never contents);
+- the listener on :443 is not exclusively `conet-node`, or any listener on :80 is not `conet-node`;
+- `/etc/cron.d/certbot` exists without the `! -d /run/systemd/system` guard. With the guard the
+  job is a no-op on systemd hosts; without it an operator must review the file;
+- a certbot unit is in a state the tool does not recognise (for example `static`).
+
+Actions, each recorded with its state before the change in
+`/var/lib/conet-node-deploy/certbot-retire.json` (root-only):
+
+- deb timer: `systemctl disable --now certbot.timer`;
+- snap: `snap stop --disable certbot.renew` (the snap behaviour is not yet verified on a test host;
+  apply it on a production host only after that run).
+
+The cron file is never modified. After the stop the tool checks again and fails if a residual unit
+remains. A second `--apply` on a retired host changes nothing. `--restore` re-enables and starts
+only what was enabled or active before the change, and records `restored_at`. Certbot, its
+`/etc/letsencrypt` lineages and their certificate files are kept, so the lineage stays usable if an
+operator needs it.
+
+`journald-limit --apply` writes `/etc/systemd/journald.conf.d/60-conet-node.conf` and restarts
+`systemd-journald`:
+
+```ini
+[Journal]
+SystemMaxUse=300M    # filesystem of /var/log up to 20 GiB
+SystemMaxUse=1G      # larger filesystems
+SystemKeepFree=1G
+```
+
+It does nothing when `SystemMaxUse` is already set elsewhere (`journald.conf` or any drop-in under
+`/etc/systemd`, `/run/systemd` or `/usr/lib/systemd`), or when the drop-in already has the same
+content. A drop-in with other content is refused. The tool never vacuums journal files; a vacuum is
+a separate approved step. `journald-limit --restore` deletes only a drop-in that carries this
+tool's marker, then restarts journald. Each restart leaves a short gap in journal capture. If
+journald fails to restart, run `--restore` to remove the drop-in.
+
+Execution repository: to be settled under A8. The script must be kept apart from the product
+repository, and it reaches the host only as a pinned commit of the approved checkout (see
+"Taking over from a CoNET-SI (TS) node" above).
+
 ## Test-only inputs in release builds (S7)
 
 The default release builds omit the `conet-node` local key inputs (`--insecure-dev-keys` and its

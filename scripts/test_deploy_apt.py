@@ -1,5 +1,6 @@
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -230,6 +231,326 @@ class MailboxMount(unittest.TestCase):
                 with self.assertRaises(deploy.DeploymentError):
                     deploy.install_systemd_file(unit, "replacement")
             self.assertEqual(unit.read_text(), "operator's existing unit")
+
+
+GUARDED_CRON = "0 */12 * * * root test -x /usr/bin/certbot -a \\! -d /run/systemd/system && certbot -q renew\n"
+LISTENERS_OK = (
+    'LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("conet-node",pid=812,fd=9))\n'
+    'LISTEN 0 4096 [::]:443 [::]:* users:(("conet-node",pid=812,fd=10))\n'
+)
+LISTENERS_APACHE_ON_80 = LISTENERS_OK + 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("apache2",pid=700,fd=6))\n'
+ENABLED_TIMER = {"enabled": "enabled", "active": "active"}
+SNAP_ENABLED = {"startup": "enabled", "current": "active"}
+MUTATING_VERBS = ("disable", "enable", "start", "stop", "restart", "daemon-reload", "reboot")
+
+
+class FakeHost:
+    """Stands in for run(): answers the read-only queries, applies the expected state changes and records every command."""
+
+    def __init__(self, timer=None, snap_timer=None, snap=None, listeners=LISTENERS_OK):
+        self.units = {
+            deploy.CERTBOT_TIMER: dict(timer) if timer else None,
+            deploy.SNAP_TIMER: dict(snap_timer) if snap_timer else None,
+        }
+        self.snap = dict(snap) if snap else None
+        self.listeners = listeners
+        self.commands = []
+        self.journal_restarts = 0
+        self.snap_stop_ignored = False
+
+    @property
+    def changes(self):
+        return [args for args in self.commands if args[0] in (deploy.SYSTEMCTL, deploy.SNAP) and args[1] in MUTATING_VERBS]
+
+    def __call__(self, *args, capture=False, quiet=False, timeout=None, cwd=None):
+        self.commands.append(args)
+        if args[0] == deploy.SYSTEMCTL and args[1] in ("is-enabled", "is-active"):
+            return self.unit_query(args)
+        if args[0] == deploy.SNAP and args[1] in ("list", "services"):
+            return self.snap_query(args)
+        if args[0] == deploy.SS:
+            return self.listeners
+        if args[0] == deploy.DPKG:
+            raise subprocess.CalledProcessError(1, list(args), output="")
+        self.change(args)
+        return None
+
+    def unit_query(self, args):
+        state = self.units.get(args[2])
+        if state is None:
+            raise subprocess.CalledProcessError(4, list(args), output="")
+        if args[1] == "is-enabled":
+            value = state["enabled"]
+            code = 0 if value in ("enabled", "enabled-runtime", "static") else 1
+        else:
+            value = state["active"]
+            code = 0 if value == "active" else 3
+        if code:
+            raise subprocess.CalledProcessError(code, list(args), output=value + "\n")
+        return value + "\n"
+
+    def snap_query(self, args):
+        if self.snap is None:
+            raise subprocess.CalledProcessError(1, list(args), output="")
+        if args[1] == "list":
+            return "Name Version Rev Tracking Publisher Notes\ncertbot 4.0.0 1 latest/stable x -\n"
+        return f"Service Startup Current Notes\n{deploy.SNAP_SERVICE} {self.snap['startup']} {self.snap['current']} -\n"
+
+    def change(self, args):
+        if args[0] == deploy.SYSTEMCTL and args[1] == "restart":
+            self.journal_restarts += 1
+        elif args[0] == deploy.SYSTEMCTL and args[1] in MUTATING_VERBS:
+            state = self.units[args[-1]]
+            if args[1] == "disable":
+                state.update(enabled="disabled", active="inactive")
+            elif args[1] == "enable":
+                state["enabled"] = "enabled"
+            elif args[1] == "start":
+                state["active"] = "active"
+        elif args[0] == deploy.SNAP and self.snap is not None and not self.snap_stop_ignored:
+            if args[1] == "stop":
+                self.snap.update(startup="disabled", current="inactive")
+            elif args[1] == "enable":
+                self.snap["startup"] = "enabled"
+            elif args[1] == "start":
+                self.snap["current"] = "active"
+
+
+class CertbotRetire(unittest.TestCase):
+    def setUp(self):
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        enter = contexts.enter_context
+        root = Path(enter(tempfile.TemporaryDirectory()))
+        self.etc = root / "etc"
+        self.letsencrypt = self.etc / "letsencrypt"
+        self.cron = self.etc / "cron.d" / "certbot"
+        self.state = root / "state" / "certbot-retire.json"
+        self.snap_bin = root / "snap"
+        (self.etc / "cron.d").mkdir(parents=True)
+        (self.letsencrypt / "renewal").mkdir(parents=True)
+        (root / "state").mkdir()
+        self.snap_bin.touch()
+        self.cron.write_text(GUARDED_CRON)
+        enter(patch.multiple(
+            deploy, ETC=self.etc, LETSENCRYPT=self.letsencrypt, CRON_CERTBOT=self.cron,
+            CERTBOT_STATE=self.state, SNAP=str(self.snap_bin),
+        ))
+        self.run = enter(patch.object(deploy, "run"))
+
+    def host(self, **kwargs):
+        self.run.side_effect = FakeHost(**kwargs)
+        return self.run.side_effect
+
+    def test_dry_run_is_the_default_and_changes_nothing(self):
+        (self.letsencrypt / "renewal" / "example.conf").write_text(
+            "authenticator = standalone\npre_hook = /usr/local/bin/notify --token=HOOK-PAYLOAD-MARKER\n"
+        )
+        host = self.host(timer=ENABLED_TIMER)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            status = deploy.certbot_retire("check")
+        self.assertEqual(status, 3)
+        self.assertEqual(host.changes, [])
+        self.assertFalse(self.state.exists())
+        self.assertIn("example", output.getvalue())
+        self.assertNotIn("HOOK-PAYLOAD-MARKER", output.getvalue())
+
+    def test_deb_host_disables_the_timer_and_leaves_the_guarded_cron_file_alone(self):
+        before = self.cron.read_bytes()
+        host = self.host(timer=ENABLED_TIMER)
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertEqual(host.changes, [(deploy.SYSTEMCTL, "disable", "--now", deploy.CERTBOT_TIMER)])
+        self.assertEqual(self.cron.read_bytes(), before)
+
+    def test_snap_host_stops_the_snap_service_and_never_touches_the_deb_timer(self):
+        host = self.host(snap=SNAP_ENABLED, snap_timer=ENABLED_TIMER)
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertEqual(host.changes, [(deploy.SNAP, "stop", "--disable", deploy.SNAP_SERVICE)])
+        self.assertEqual(json.loads(self.state.read_text())["units"][0]["before"]["startup"], "enabled")
+
+    def test_host_without_residual_certbot_changes_nothing(self):
+        host = self.host()
+        self.assertEqual(deploy.certbot_retire("check"), 0)
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertEqual(host.changes, [])
+        self.assertFalse(self.state.exists())
+
+    def test_second_apply_changes_nothing_and_keeps_the_first_record(self):
+        host = self.host(timer=ENABLED_TIMER)
+        deploy.certbot_retire("apply")
+        first = self.state.read_text()
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertEqual(len(host.changes), 1)
+        self.assertEqual(self.state.read_text(), first)
+
+    def test_other_config_referencing_letsencrypt_live_refuses_before_any_change(self):
+        site = self.etc / "nginx" / "sites" / "default.conf"
+        site.parent.mkdir(parents=True)
+        site.write_text("ssl_certificate /etc/letsencrypt/live/site/fullchain.pem;\n")
+        host = self.host(timer=ENABLED_TIMER)
+        with self.assertRaisesRegex(deploy.DeploymentError, "letsencrypt/live"):
+            deploy.certbot_retire("apply")
+        self.assertEqual(host.changes, [])
+        self.assertFalse(self.state.exists())
+        # Negative control: the same host passes once the foreign reference is gone.
+        site.unlink()
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertEqual(host.changes, [(deploy.SYSTEMCTL, "disable", "--now", deploy.CERTBOT_TIMER)])
+
+    def test_missing_cron_guard_refuses_and_a_present_guard_passes(self):
+        self.cron.write_text("0 */12 * * * root certbot -q renew\n")
+        host = self.host(timer=ENABLED_TIMER)
+        with self.assertRaisesRegex(deploy.DeploymentError, "systemd guard"):
+            deploy.certbot_retire("apply")
+        self.assertEqual(host.changes, [])
+        # Negative control: with the guard in place the same host is retired.
+        self.cron.write_text(GUARDED_CRON)
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertEqual(len(host.changes), 1)
+
+    def test_foreign_listener_on_port_80_refuses(self):
+        host = self.host(timer=ENABLED_TIMER, listeners=LISTENERS_APACHE_ON_80)
+        with self.assertRaisesRegex(deploy.DeploymentError, ":80"):
+            deploy.certbot_retire("apply")
+        self.assertEqual(host.changes, [])
+
+    def test_port_443_without_conet_node_refuses(self):
+        host = self.host(timer=ENABLED_TIMER, listeners="")
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.certbot_retire("apply")
+        self.assertEqual(host.changes, [])
+
+    def test_unclassifiable_timer_state_refuses(self):
+        host = self.host(timer={"enabled": "static", "active": "inactive"})
+        with self.assertRaisesRegex(deploy.DeploymentError, "cannot be classified"):
+            deploy.certbot_retire("apply")
+        self.assertEqual(host.changes, [])
+
+    def test_restore_replays_the_recorded_before_state(self):
+        host = self.host(timer=ENABLED_TIMER)
+        deploy.certbot_retire("apply")
+        self.assertEqual(deploy.certbot_retire("restore"), 0)
+        self.assertEqual(
+            host.changes[1:],
+            [(deploy.SYSTEMCTL, "enable", deploy.CERTBOT_TIMER), (deploy.SYSTEMCTL, "start", deploy.CERTBOT_TIMER)],
+        )
+        self.assertIn("restored_at", json.loads(self.state.read_text()))
+        count = len(host.changes)
+        self.assertEqual(deploy.certbot_retire("restore"), 0)
+        self.assertEqual(len(host.changes), count)
+
+    def test_restore_does_not_start_a_timer_that_was_inactive(self):
+        host = self.host(timer={"enabled": "enabled", "active": "inactive"})
+        deploy.certbot_retire("apply")
+        deploy.certbot_retire("restore")
+        self.assertEqual(host.changes[1:], [(deploy.SYSTEMCTL, "enable", deploy.CERTBOT_TIMER)])
+
+    def test_snap_restore_replays_enable_and_start(self):
+        host = self.host(snap=SNAP_ENABLED)
+        deploy.certbot_retire("apply")
+        deploy.certbot_retire("restore")
+        self.assertEqual(
+            host.changes[1:],
+            [(deploy.SNAP, "enable", deploy.SNAP_SERVICE), (deploy.SNAP, "start", deploy.SNAP_SERVICE)],
+        )
+
+    def test_restore_without_a_record_refuses(self):
+        host = self.host(timer=ENABLED_TIMER)
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.certbot_retire("restore")
+        self.assertEqual(host.changes, [])
+
+    def test_apply_fails_when_a_residual_unit_survives_the_stop(self):
+        host = self.host(snap=SNAP_ENABLED)
+        host.snap_stop_ignored = True
+        with self.assertRaisesRegex(deploy.DeploymentError, "remains"):
+            deploy.certbot_retire("apply")
+
+
+class JournaldLimit(unittest.TestCase):
+    def setUp(self):
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        enter = contexts.enter_context
+        root = Path(enter(tempfile.TemporaryDirectory()))
+        self.etc = root / "etc" / "systemd"
+        self.run_dir = root / "run" / "systemd"
+        self.vendor = root / "usr" / "lib" / "systemd"
+        for directory in (self.etc, self.run_dir, self.vendor):
+            (directory / "journald.conf.d").mkdir(parents=True)
+        self.drop_in = self.etc / "journald.conf.d" / "60-conet-node.conf"
+        enter(patch.multiple(deploy, JOURNALD_ETC=self.etc, JOURNALD_RUN=self.run_dir, JOURNALD_VENDOR=self.vendor))
+        self.total = enter(patch.object(deploy, "filesystem_bytes", return_value=9_600_000_000))
+        self.run = enter(patch.object(deploy, "run"))
+
+    def test_size_tier_follows_the_filesystem(self):
+        self.assertEqual(deploy.journald_max_use(9_600_000_000), "300M")
+        self.assertEqual(deploy.journald_max_use(20 * 1024 ** 3), "300M")
+        self.assertEqual(deploy.journald_max_use(20 * 1024 ** 3 + 1), "1G")
+        self.assertEqual(deploy.journald_max_use(77 * 1024 ** 3), "1G")
+
+    def test_dry_run_writes_nothing_and_restarts_nothing(self):
+        self.assertEqual(deploy.journald_limit("check"), 3)
+        self.assertFalse(self.drop_in.exists())
+        self.run.assert_not_called()
+
+    def test_apply_writes_the_cap_for_a_small_disk_and_restarts_journald(self):
+        self.assertEqual(deploy.journald_limit("apply"), 0)
+        text = self.drop_in.read_text()
+        self.assertIn("SystemMaxUse=300M\n", text)
+        self.assertIn("SystemKeepFree=1G\n", text)
+        self.run.assert_called_once_with(deploy.SYSTEMCTL, "restart", "systemd-journald")
+        self.run.reset_mock()
+        self.assertEqual(deploy.journald_limit("apply"), 0)
+        self.run.assert_not_called()
+
+    def test_large_disk_gets_the_larger_cap(self):
+        self.total.return_value = 77 * 1024 ** 3
+        self.assertEqual(deploy.journald_limit("apply"), 0)
+        self.assertIn("SystemMaxUse=1G\n", self.drop_in.read_text())
+
+    def test_explicit_limit_elsewhere_is_left_alone(self):
+        (self.etc / "journald.conf.d" / "10-site.conf").write_text("[Journal]\nSystemMaxUse=2G\n")
+        self.assertEqual(deploy.journald_limit("apply"), 0)
+        self.assertFalse(self.drop_in.exists())
+        self.run.assert_not_called()
+
+    def test_commented_limit_does_not_count_as_explicit(self):
+        (self.etc / "journald.conf").write_text("[Journal]\n#SystemMaxUse=\n")
+        self.assertEqual(deploy.journald_limit("apply"), 0)
+        self.assertTrue(self.drop_in.exists())
+
+    def test_existing_drop_in_with_other_content_refuses(self):
+        self.drop_in.write_text("[Journal]\nSystemMaxUse=2G\n")
+        with self.assertRaisesRegex(deploy.DeploymentError, "operator review"):
+            deploy.journald_limit("apply")
+        self.run.assert_not_called()
+
+    def test_restore_removes_only_the_drop_in_it_wrote(self):
+        deploy.journald_limit("apply")
+        self.run.reset_mock()
+        self.assertEqual(deploy.journald_limit("restore"), 0)
+        self.assertFalse(self.drop_in.exists())
+        self.run.assert_called_once_with(deploy.SYSTEMCTL, "restart", "systemd-journald")
+
+    def test_restore_refuses_a_file_it_did_not_write(self):
+        self.drop_in.write_text("[Journal]\nSystemMaxUse=2G\n")
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.journald_limit("restore")
+        self.assertTrue(self.drop_in.exists())
+        self.run.assert_not_called()
+
+
+class RetirementCli(unittest.TestCase):
+    def test_new_steps_default_to_dry_run_and_the_modes_exclude_each_other(self):
+        parser = deploy.build_parser()
+        self.assertEqual(parser.parse_args(["certbot-retire"]).action, "check")
+        self.assertEqual(parser.parse_args(["journald-limit"]).action, "check")
+        self.assertEqual(parser.parse_args(["certbot-retire", "--apply"]).action, "apply")
+        self.assertEqual(parser.parse_args(["journald-limit", "--restore"]).action, "restore")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["certbot-retire", "--apply", "--restore"])
 
 
 if __name__ == "__main__":

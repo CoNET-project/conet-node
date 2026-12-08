@@ -2,6 +2,7 @@
 """Retire the managed TS node, record an OS upgrade and install from signed APT on this host."""
 
 import argparse
+import datetime
 import fcntl
 import hashlib
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import pwd
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -45,10 +47,353 @@ TS_PROPERTIES = (
     "ControlGroup", "Job", "KillMode", "KillSignal", "SendSIGKILL",
     "TimeoutStopFailureMode",
 )
+CERTBOT_STATE = STATE_DIRECTORY / "certbot-retire.json"
+ETC = Path("/etc")
+LETSENCRYPT = Path("/etc/letsencrypt")
+CRON_CERTBOT = Path("/etc/cron.d/certbot")
+CRON_GUARD = re.compile(r"!\s*-d\s+/run/systemd/system")
+CERTBOT_TIMER = "certbot.timer"
+SNAP = "/usr/bin/snap"
+SNAP_SERVICE = "certbot.renew"
+SNAP_TIMER = "snap.certbot.renew.timer"
+DPKG = "/usr/bin/dpkg-query"
+SS = "/usr/bin/ss"
+ENABLED_STATES = ("enabled", "enabled-runtime")
+INERT_STATES = ("disabled", "masked", "masked-runtime")
+LIVE_REFERENCE = b"letsencrypt/live"
+LISTENER_OWNER = "conet-node"
+JOURNALD_ETC = Path("/etc/systemd")
+JOURNALD_RUN = Path("/run/systemd")
+JOURNALD_VENDOR = Path("/usr/lib/systemd")
+JOURNAL_STORAGE = Path("/var/log")
+JOURNAL_SMALL_BYTES = 20 * 1024 ** 3
+JOURNALD_MARKER = "# conet-node journald-limit (scripts/deploy_apt.py); remove with journald-limit --restore\n"
+SYSTEM_MAX_USE = re.compile(r"^\s*SystemMaxUse\s*=", re.MULTILINE)
 
 
 class DeploymentError(Exception):
     pass
+
+
+def probe(*args):
+    """Read-only query: return (exit code, stdout) instead of failing on a non-zero exit."""
+    try:
+        return 0, run(*args, capture=True)
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode, exc.stdout or ""
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def unit_state(unit):
+    code, enabled = probe(SYSTEMCTL, "is-enabled", unit)
+    enabled = enabled.strip()
+    if code == 4 or enabled == "not-found":
+        return {"unit": unit, "present": False}
+    _, active = probe(SYSTEMCTL, "is-active", unit)
+    return {"unit": unit, "present": True, "enabled": enabled, "active": active.strip()}
+
+
+def timer_verdict(state):
+    if not state["present"]:
+        return "absent"
+    if state["enabled"] in ENABLED_STATES or state["active"] == "active":
+        return "residual"
+    if state["enabled"] in INERT_STATES and state["active"] in ("inactive", "failed"):
+        return "clean"
+    return "unknown"
+
+
+def snap_service_state():
+    if not Path(SNAP).exists():
+        return None
+    code, _ = probe(SNAP, "list", "certbot")
+    if code == 1:
+        return None
+    if code != 0:
+        raise DeploymentError("snap certbot state is unavailable")
+    code, output = probe(SNAP, "services", SNAP_SERVICE)
+    rows = [line.split() for line in output.splitlines() if line.strip()]
+    if code != 0 or not rows or len(rows[-1]) < 3 or rows[-1][0] != SNAP_SERVICE:
+        raise DeploymentError("snap certbot service state is unavailable")
+    return {"service": SNAP_SERVICE, "startup": rows[-1][1], "current": rows[-1][2]}
+
+
+def snap_verdict(state):
+    if state is None:
+        return "absent"
+    if state["startup"] == "enabled" or state["current"] == "active":
+        return "residual"
+    if state["startup"] == "disabled" and state["current"] == "inactive":
+        return "clean"
+    return "unknown"
+
+
+def cron_state():
+    if not CRON_CERTBOT.is_file():
+        return {"present": False}
+    return {"present": True, "guarded": CRON_GUARD.search(CRON_CERTBOT.read_text()) is not None}
+
+
+def live_references():
+    """Names of /etc files that mention letsencrypt/live, outside /etc/letsencrypt; names only, never contents.
+
+    Key material and password databases are never opened: directories named private and the
+    shadow, gshadow and ssh host key files are skipped.
+    """
+    hits, unreadable, scanned = [], [], 0
+
+    def on_error(error):
+        unreadable.append(str(error.filename))
+
+    for dirpath, dirnames, filenames in os.walk(ETC, onerror=on_error):
+        here = Path(dirpath)
+        dirnames[:] = [name for name in dirnames if here / name != LETSENCRYPT and name != "private"]
+        for name in filenames:
+            path = here / name
+            if name in ("shadow", "shadow-", "gshadow", "gshadow-") or (name.startswith("ssh_host_") and name.endswith("_key")):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            scanned += 1
+            try:
+                data = path.read_bytes()
+            except OSError:
+                unreadable.append(str(path))
+                continue
+            if LIVE_REFERENCE in data:
+                hits.append(str(path))
+    return hits, unreadable, scanned
+
+
+def require_web_listeners():
+    code, output = probe(SS, "-H", "-ltnp")
+    if code != 0:
+        raise DeploymentError("listening sockets are unavailable")
+    owners = {"80": set(), "443": set()}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        port = fields[3].rsplit(":", 1)[-1]
+        if port not in owners:
+            continue
+        names = set(re.findall(r'\("([^"]+)"', line))
+        if not names:
+            raise DeploymentError(f"listener on :{port} has no verifiable owner")
+        owners[port] |= names
+    if owners["443"] != {LISTENER_OWNER}:
+        raise DeploymentError(f":443 must be served only by {LISTENER_OWNER}; found {sorted(owners['443']) or 'none'}")
+    if not owners["80"] <= {LISTENER_OWNER}:
+        raise DeploymentError(f":80 may be served only by {LISTENER_OWNER}; found {sorted(owners['80'])}")
+
+
+def renewal_summary():
+    """Authenticator and hook counts per lineage; hook text is never returned."""
+    summary = []
+    for conf in sorted((LETSENCRYPT / "renewal").glob("*.conf")):
+        text = conf.read_text()
+        match = re.search(r"^\s*authenticator\s*=\s*(\S+)", text, re.MULTILINE)
+        summary.append({
+            "lineage": conf.stem,
+            "authenticator": match[1] if match else "unset",
+            "hooks": {kind: len(re.findall(rf"^\s*{kind}_hook\s*=", text, re.MULTILINE))
+                      for kind in ("pre", "post", "deploy", "renew")},
+        })
+    return summary
+
+
+def certbot_survey():
+    """Read-only survey. Raises DeploymentError when a precheck fails; changes nothing."""
+    hits, unreadable, scanned = live_references()
+    if unreadable:
+        raise DeploymentError(f"/etc scan is incomplete: {len(unreadable)} entries could not be read")
+    if hits:
+        raise DeploymentError("other configuration still references /etc/letsencrypt/live: " + ", ".join(sorted(hits)))
+    require_web_listeners()
+    cron = cron_state()
+    if cron["present"] and not cron["guarded"]:
+        raise DeploymentError(f"{CRON_CERTBOT} has no systemd guard; operator review required")
+    timer = unit_state(CERTBOT_TIMER)
+    snap = snap_service_state()
+    verdicts = {CERTBOT_TIMER: timer_verdict(timer), SNAP_SERVICE: snap_verdict(snap)}
+    unclear = sorted(name for name, verdict in verdicts.items() if verdict == "unknown")
+    if unclear:
+        raise DeploymentError("unit state cannot be classified: " + ", ".join(unclear))
+    actions = []
+    if verdicts[CERTBOT_TIMER] == "residual":
+        actions.append({"unit": CERTBOT_TIMER, "before": timer,
+                        "command": (SYSTEMCTL, "disable", "--now", CERTBOT_TIMER)})
+    if verdicts[SNAP_SERVICE] == "residual":
+        actions.append({"unit": SNAP_SERVICE, "before": snap,
+                        "command": (SNAP, "stop", "--disable", SNAP_SERVICE)})
+    return {"scanned": scanned, "cron": cron, "timer": timer, "snap": snap,
+            "snap_timer": unit_state(SNAP_TIMER), "actions": actions}
+
+
+def describe_unit(state):
+    if not state["present"]:
+        return "absent"
+    return f"enabled={state['enabled']} active={state['active']}"
+
+
+def describe_snap(state):
+    if state is None:
+        return "absent"
+    return f"startup={state['startup']} current={state['current']}"
+
+
+def load_certbot_state():
+    if not CERTBOT_STATE.exists():
+        return None
+    try:
+        return json.loads(CERTBOT_STATE.read_text())
+    except ValueError:
+        raise DeploymentError("certbot-retire state file is unreadable") from None
+
+
+def certbot_retire(action):
+    if action == "restore":
+        return restore_certbot()
+    survey = certbot_survey()
+    code, dpkg_output = probe(DPKG, "-W", "-f=${Status}", "certbot")
+    installed = "installed" if code == 0 and "install ok installed" in dpkg_output else "not installed"
+    print(f"PRECHECK ok: {survey['scanned']} files under /etc scanned, no reference to /etc/letsencrypt/live; "
+          f"web listeners owned only by {LISTENER_OWNER}", flush=True)
+    print(f"{CERTBOT_TIMER}: {describe_unit(survey['timer'])}", flush=True)
+    print(f"snap {SNAP_SERVICE}: {describe_snap(survey['snap'])}", flush=True)
+    print(f"{SNAP_TIMER} (report only): {describe_unit(survey['snap_timer'])}", flush=True)
+    print(f"deb certbot package: {installed}", flush=True)
+    cron = survey["cron"]
+    print(f"{CRON_CERTBOT}: "
+          + ("present, systemd guard in place, left unchanged" if cron["present"] else "absent"), flush=True)
+    for lineage in renewal_summary():
+        hooks = " ".join(f"{kind}={count}" for kind, count in lineage["hooks"].items())
+        print(f"renewal {lineage['lineage']}: authenticator={lineage['authenticator']} hooks {hooks}", flush=True)
+    for item in survey["actions"]:
+        print("PLAN " + " ".join(item["command"]), flush=True)
+    if action == "check":
+        state = "residual" if survey["actions"] else "clean"
+        print(f"CERTBOT_RETIRE dry-run state={state} actions={len(survey['actions'])}", flush=True)
+        return 3 if survey["actions"] else 0
+    if not survey["actions"]:
+        print("CERTBOT_RETIRE rc=0 state=clean actions=0", flush=True)
+        return 0
+    previous = load_certbot_state()
+    if previous and previous.get("restored_at"):
+        previous = None
+    units = {} if previous is None else {item["unit"]: item for item in previous["units"]}
+    for item in survey["actions"]:
+        units.setdefault(item["unit"], {"unit": item["unit"], "before": item["before"]})
+    record = {"schema": 1, "recorded_at": utc_now(),
+              "cron": "present, guard in place, left unchanged" if cron["present"] else "absent",
+              "units": list(units.values())}
+    write_receipt(CERTBOT_STATE, record)
+    for item in survey["actions"]:
+        run(*item["command"])
+    after = certbot_survey()
+    if after["actions"]:
+        raise DeploymentError("residual certbot unit remains after stop; operator review required")
+    record["after"] = {"timer": after["timer"], "snap": after["snap"]}
+    record["finished_at"] = utc_now()
+    write_receipt(CERTBOT_STATE, record)
+    print(f"CERTBOT_RETIRE rc=0 state=retired actions={len(survey['actions'])}", flush=True)
+    return 0
+
+
+def restore_certbot():
+    record = load_certbot_state()
+    if record is None:
+        raise DeploymentError("no recorded certbot-retire state; nothing to restore")
+    if record.get("restored_at"):
+        print("CERTBOT_RESTORE rc=0 state=already-restored", flush=True)
+        return 0
+    for item in record["units"]:
+        before = item["before"]
+        if item["unit"] == CERTBOT_TIMER:
+            if before.get("enabled") in ENABLED_STATES:
+                run(SYSTEMCTL, "enable", CERTBOT_TIMER)
+            if before.get("active") == "active":
+                run(SYSTEMCTL, "start", CERTBOT_TIMER)
+        else:
+            if before.get("startup") == "enabled":
+                run(SNAP, "enable", SNAP_SERVICE)
+            if before.get("current") == "active":
+                run(SNAP, "start", SNAP_SERVICE)
+    record["restored_at"] = utc_now()
+    write_receipt(CERTBOT_STATE, record)
+    print(f"CERTBOT_RESTORE rc=0 state=restored units={len(record['units'])}", flush=True)
+    return 0
+
+
+def filesystem_bytes(path):
+    return shutil.disk_usage(path).total
+
+
+def journald_max_use(total_bytes):
+    return "300M" if total_bytes <= JOURNAL_SMALL_BYTES else "1G"
+
+
+def journald_drop_in():
+    return JOURNALD_ETC / "journald.conf.d" / "60-conet-node.conf"
+
+
+def journald_text(max_use):
+    return f"{JOURNALD_MARKER}[Journal]\nSystemMaxUse={max_use}\nSystemKeepFree=1G\n"
+
+
+def journald_survey():
+    drop_in = journald_drop_in()
+    max_use = journald_max_use(filesystem_bytes(JOURNAL_STORAGE))
+    expected = journald_text(max_use)
+    explicit = []
+    for root in (JOURNALD_ETC, JOURNALD_RUN, JOURNALD_VENDOR):
+        candidates = [root / "journald.conf", *sorted((root / "journald.conf.d").glob("*.conf"))]
+        for path in candidates:
+            if path != drop_in and path.is_file() and SYSTEM_MAX_USE.search(path.read_text()):
+                explicit.append(str(path))
+    if drop_in.exists():
+        if drop_in.read_text() != expected:
+            raise DeploymentError(f"{drop_in} exists with other content; operator review required")
+        state = "present"
+    elif explicit:
+        state = "explicit"
+    else:
+        state = "pending"
+    return {"drop_in": drop_in, "max_use": max_use, "text": expected, "explicit": explicit, "state": state}
+
+
+def journald_limit(action):
+    if action == "restore":
+        return restore_journald()
+    survey = journald_survey()
+    if survey["state"] != "pending":
+        detail = f" explicit={','.join(survey['explicit'])}" if survey["explicit"] else ""
+        print(f"JOURNALD_LIMIT rc=0 state={survey['state']} changes=0{detail}", flush=True)
+        return 0
+    if action == "check":
+        print(f"JOURNALD_LIMIT dry-run state=pending max_use={survey['max_use']} "
+              f"would=write {survey['drop_in']} and restart systemd-journald", flush=True)
+        return 3
+    install_systemd_file(survey["drop_in"], survey["text"])
+    run(SYSTEMCTL, "restart", "systemd-journald")
+    print(f"JOURNALD_LIMIT rc=0 state=applied max_use={survey['max_use']}", flush=True)
+    return 0
+
+
+def restore_journald():
+    drop_in = journald_drop_in()
+    if not drop_in.exists():
+        print("JOURNALD_RESTORE rc=0 state=absent changes=0", flush=True)
+        return 0
+    if drop_in.is_symlink() or not drop_in.is_file() or not drop_in.read_text().startswith(JOURNALD_MARKER):
+        raise DeploymentError(f"{drop_in} was not written by journald-limit; operator review required")
+    drop_in.unlink()
+    run(SYSTEMCTL, "restart", "systemd-journald")
+    print("JOURNALD_RESTORE rc=0 state=removed", flush=True)
+    return 0
 
 
 def run(*args, capture=False, quiet=False, timeout=None, cwd=None):
@@ -285,7 +630,7 @@ BindPaths={MAPPED_MAILBOX}:/run/conet-node/ts-mailbox:norbind
 def trusted_file(path):
     metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
-        raise DeploymentError("APT source or its public keyring is not root-managed")
+        raise DeploymentError("file must be a root-owned regular file without group or other write")
     return path.read_bytes()
 
 
@@ -427,7 +772,7 @@ def install(path, receipt):
     print(f"APT_INSTALL rc=0 boot_id={after} version={receipt['version']}", flush=True)
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="step", required=True)
     options = commands.add_parser("prepare", help="retire TS and run the OS upgrade")
@@ -436,6 +781,22 @@ def main(argv=None):
     options.add_argument("--version", required=True)
     commands.add_parser("reboot", help="schedule an ordinary reboot after a completed upgrade")
     commands.add_parser("install", help="verify the new boot and install the signed package")
+    for name, text in (
+        ("certbot-retire", "stop and disable residual certbot renewal (dry-run unless --apply)"),
+        ("journald-limit", "cap journald disk use with a drop-in (dry-run unless --apply)"),
+    ):
+        step = commands.add_parser(name, help=text)
+        mode = step.add_mutually_exclusive_group()
+        mode.add_argument("--check", dest="action", action="store_const", const="check",
+                          help="print what would change; change nothing (default)")
+        mode.add_argument("--apply", dest="action", action="store_const", const="apply")
+        mode.add_argument("--restore", dest="action", action="store_const", const="restore")
+        step.set_defaults(action="check")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     if sys.platform != "linux" or os.geteuid() != 0:
         parser.error("run as root on the target Linux host")
@@ -449,6 +810,10 @@ def main(argv=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.step == "prepare":
                 prepare(args, path)
+            elif args.step == "certbot-retire":
+                return certbot_retire(args.action)
+            elif args.step == "journald-limit":
+                return journald_limit(args.action)
             else:
                 receipt = json.loads(path.read_text())
                 operation = reboot if args.step == "reboot" else install
