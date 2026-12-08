@@ -63,7 +63,8 @@ pub struct NodeCtx {
     pub validator_pools: Arc<crate::validator_mining::Pools>,
     pub mining_liveness: Arc<crate::mining_liveness::MiningLiveness>,
     pub(crate) my_ip_address: crate::my_ip_address::Discovery,
-    /// `--evidence-log`: node-side delivery evidence rows. None = off (default).
+    /// Test-fault builds only: node-side delivery evidence rows. None = off (default).
+    #[cfg(feature = "test-fault")]
     pub evidence: Option<Arc<crate::evidence::EvidenceLog>>,
 }
 
@@ -106,6 +107,7 @@ impl NodeCtx {
             validator_pools: Arc::new(crate::validator_mining::Pools::default()),
             mining_liveness: Arc::new(crate::mining_liveness::MiningLiveness::default()),
             my_ip_address: crate::my_ip_address::Discovery::default(),
+            #[cfg(feature = "test-fault")]
             evidence: None,
         }
     }
@@ -308,7 +310,8 @@ async fn post(
         let _ = stream.write_all(&http::not_found()).await;
         return;
     };
-    // Evidence only: hashes of the armor as received (nothing is kept when the flag is off).
+    // Test-fault builds only: hashes of the armor as received (nothing is kept without the log).
+    #[cfg(feature = "test-fault")]
     let received = ctx
         .evidence
         .as_ref()
@@ -343,6 +346,7 @@ async fn post(
         } => {
             let resolved = ctx.resolve(&key_id).await;
             if let Some(response) = route_error_response(&resolved) {
+                #[cfg(feature = "test-fault")]
                 if let Some(ev) = &ctx.evidence {
                     let why = if resolved == Resolved::NoRoute {
                         "route_unknown"
@@ -356,6 +360,7 @@ async fn post(
             }
             match resolved {
                 Resolved::Plan(plan) => {
+                    #[cfg(feature = "test-fault")]
                     if let Some(ev) = &ctx.evidence {
                         ev.post_forward(
                             received.as_ref(),
@@ -370,6 +375,7 @@ async fn post(
                 Resolved::Local => {
                     let hop_bytes = Node::verified_hop_bytes(&hops, now_secs());
                     let hops_len = hops.len();
+                    #[cfg(feature = "test-fault")]
                     let evidence_armor = ctx.evidence.is_some().then(|| armor.clone());
                     let h = crate::store::armor_hash(&armor);
                     let report = ctx
@@ -384,6 +390,7 @@ async fn post(
                             },
                         )
                         .await;
+                    #[cfg(feature = "test-fault")]
                     if let (Some(ev), Some(a)) = (&ctx.evidence, evidence_armor) {
                         ev.store(received.as_ref(), &a, report);
                     }
@@ -392,6 +399,7 @@ async fn post(
                 Resolved::Remote(addr) => {
                     // The wallet may be the signer client (blocking socket call): keep it off I/O threads.
                     let c = ctx.clone();
+                    #[cfg(feature = "test-fault")]
                     let hops_len = hops.len();
                     let (k, a, h) = (key_id.clone(), armor.clone(), hops);
                     let header = tokio::task::spawn_blocking(move || {
@@ -410,6 +418,7 @@ async fn post(
                     .unwrap_or(Err("join"));
                     match header {
                         Ok(header) => {
+                            #[cfg(feature = "test-fault")]
                             if let Some(ev) = &ctx.evidence {
                                 ev.post_forward(
                                     received.as_ref(),
@@ -430,6 +439,7 @@ async fn post(
                             .await
                         }
                         Err(reason) => {
+                            #[cfg(feature = "test-fault")]
                             if let Some(ev) = &ctx.evidence {
                                 ev.post_refused(received.as_ref(), true, reason);
                             }
@@ -474,6 +484,7 @@ async fn post(
             crate::voice::chunk(stream, locator, mac, blob, ctx).await
         }
         Step::Close { reason, attack } => {
+            #[cfg(feature = "test-fault")]
             if let Some(ev) = &ctx.evidence {
                 ev.post_refused(received.as_ref(), attack, reason);
             }

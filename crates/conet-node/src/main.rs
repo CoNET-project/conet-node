@@ -123,7 +123,7 @@ fn max_body_from(value: Option<&str>) -> Result<Option<usize>, String> {
 /// followed by another flag, empty, or blank), would otherwise fall back to a default, to a
 /// different route, key, storage or certificate source, or to a built-in address. The node
 /// refuses to start instead. Only the flag name is printed, never a value.
-const FAIL_CLOSED_FLAGS: [&str; 31] = [
+const FAIL_CLOSED_FLAGS: [&str; 30] = [
     "--ts-mailbox-digest",
     "--import-ts-mailbox",
     "--export-ts-mailbox",
@@ -154,8 +154,13 @@ const FAIL_CLOSED_FLAGS: [&str; 31] = [
     "--treasury-v3-base-deploy-block",
     "--treasury-v3-conet-deploy-block",
     "--runtime-state-dir",
-    "--evidence-log",
 ];
+
+/// Test-fault builds only: the value flag of the test-fault evidence log fails closed the same way.
+#[cfg(feature = "test-fault")]
+const FAIL_CLOSED_TEST_FLAGS: &[&str] = &["--evidence-log"];
+#[cfg(not(feature = "test-fault"))]
+const FAIL_CLOSED_TEST_FLAGS: &[&str] = &[];
 
 /// True when a value is present and usable: not missing, not another flag, not blank.
 fn has_value(v: Option<&String>) -> bool {
@@ -164,11 +169,15 @@ fn has_value(v: Option<&String>) -> bool {
 
 /// The first fail-closed value flag that appears without a usable value. Name only.
 fn valueless_flag(args: &[String]) -> Option<&'static str> {
-    FAIL_CLOSED_FLAGS.iter().copied().find(|f| {
-        args.iter()
-            .enumerate()
-            .any(|(i, a)| a == f && !has_value(args.get(i + 1)))
-    })
+    FAIL_CLOSED_FLAGS
+        .iter()
+        .chain(FAIL_CLOSED_TEST_FLAGS.iter())
+        .copied()
+        .find(|f| {
+            args.iter()
+                .enumerate()
+                .any(|(i, a)| a == f && !has_value(args.get(i + 1)))
+        })
 }
 
 /// A flag whose value counts only when it is non-blank. Used for `--rpc` and `--api-base`, so a
@@ -442,7 +451,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
     );
     ctx.epoch_rpc = epoch_rpc;
-    // Off unless asked: node-side delivery evidence for tests (see `evidence`).
+    // Test-fault builds only, off unless asked: node-side delivery evidence (see `evidence`).
+    #[cfg(feature = "test-fault")]
     if let Some(path) = arg("--evidence-log") {
         let log =
             conet_node::evidence::EvidenceLog::open(std::path::Path::new(&path), &ctx.key_id)?;
@@ -874,15 +884,24 @@ mod arg_tests {
 
 #[cfg(test)]
 mod refusal_tests {
-    use super::{valueless_flag, FAIL_CLOSED_FLAGS};
+    use super::{valueless_flag, FAIL_CLOSED_FLAGS, FAIL_CLOSED_TEST_FLAGS};
 
     fn argv(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Every fail-closed value flag of this build.
+    fn all_fail_closed() -> Vec<&'static str> {
+        FAIL_CLOSED_FLAGS
+            .iter()
+            .chain(FAIL_CLOSED_TEST_FLAGS.iter())
+            .copied()
+            .collect()
+    }
+
     #[test]
     fn every_fail_closed_flag_without_a_value_refuses_to_start() {
-        for f in FAIL_CLOSED_FLAGS {
+        for f in all_fail_closed() {
             assert_eq!(valueless_flag(&argv(&["bin", f])), Some(f), "{f} at end");
             assert_eq!(
                 valueless_flag(&argv(&["bin", f, "--public-ip", "203.0.113.7"])),
@@ -900,7 +919,7 @@ mod refusal_tests {
 
     #[test]
     fn every_fail_closed_flag_with_a_usable_value_starts() {
-        for f in FAIL_CLOSED_FLAGS {
+        for f in all_fail_closed() {
             assert_eq!(valueless_flag(&argv(&["bin", f, "v1"])), None, "{f}");
             assert_eq!(valueless_flag(&argv(&["bin", f, "-1"])), None, "{f} -1");
         }
@@ -908,7 +927,7 @@ mod refusal_tests {
 
     #[test]
     fn an_absent_flag_still_starts() {
-        for f in FAIL_CLOSED_FLAGS {
+        for f in all_fail_closed() {
             assert_eq!(
                 valueless_flag(&argv(&["bin", "--other", "x"])),
                 None,

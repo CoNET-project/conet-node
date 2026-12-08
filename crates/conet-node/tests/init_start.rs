@@ -369,6 +369,10 @@ fn without_init_json_the_unit_uses_the_original_mailbox_and_keeps_the_old_networ
     let merged = conet_node::init_args::merge(&new_argv, None, &settings, &|| vec![]).unwrap();
     let new = flag_pairs(&merged.argv);
     let mut old = old;
+    // The pilot-only evidence log flag is intentionally gone from the unit: a release build has no
+    // such option, so an upgraded node stops writing the log. This is the only allowed difference.
+    assert!(!new_unit.contains("--evidence-log"));
+    assert!(old.remove("--evidence-log").is_some());
     // The installed unit takes the TS mailbox via its mount and retains the other defaults.
     assert_eq!(
         new.get("--init-config").map(String::as_str),

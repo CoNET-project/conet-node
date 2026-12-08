@@ -261,7 +261,8 @@ impl RouteTable {
     }
 
     /// Route key ID (the node's public domain label) of the node at `addr`, if the table has one.
-    /// A scan; used only by the evidence log.
+    /// A scan; used only by the test-fault evidence log.
+    #[cfg(feature = "test-fault")]
     pub fn node_key_of_addr(&self, addr: SocketAddr) -> Option<String> {
         self.nodes
             .read()
