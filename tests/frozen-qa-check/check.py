@@ -7,31 +7,42 @@ Usage (run with -I, standard library only):
 
 The checker reads only committed objects of the requested commit (git ls-tree
 and git cat-file --batch). It never reads the working tree or any built
-artifact. The identifier manifest (identifiers.json) and this file come from the
-checker's own directory.
+artifact. The identifier manifest (identifiers.json) and this file are read from
+the checker's own directory; see README.md for how a formal freeze pins them.
 
 Exit status: 0 = no hits, 1 = one or more hits, 2 = usage or git error.
 Output: a header line, one "HIT <file>:<line> <identifier>" line per hit, and a
 RESULT line. Line contents are never printed.
 
-Allowed locations (a hit inside these is not counted):
+Allowed (not counted):
   - repo-root tests/ and crates/<crate>/tests/ (see identifiers.json)
   - scripts/test_*.py
-  - the S7 section of deploy/apt/README.md (section-bound, not the whole file)
-  - Rust items or blocks gated by #[cfg(test)] or #[cfg(feature = "test-fault")],
-    including inner #![cfg(...)] file gates
-Comments are not counted in Rust files (they are not compiled). Strings and code are.
+  - the S7 section of deploy/apt/README.md (section-bound)
+  - Rust items, statements, blocks, fields, variants and array elements gated by
+    #[cfg(test)] or #[cfg(feature = "test-fault")]; file-level #![cfg(...)]
+  - form 2: #[cfg(not(feature = "test-fault"))] on an empty fn whose signature
+    matches the test-fault-gated fn of the same name in the same file
+  - Cargo.toml: test-fault in a non-default [features] key, and in dev-dependencies
+  - exact file + identifier allowances (manifest exact_allowances, with max_hits)
+  - named blocks (manifest named_blocks): the block starting at a named line
+  - line allowances (manifest line_allowances): one file, one identifier, and
+    one exact stripped line text (compared by sha256), with max_hits. A changed
+    line text stops the allowance and the line is counted again.
+Not allowed (counted): #[cfg(not(...))] other than form 2; a statement after a
+gated statement in the same function; any identifier in a comment is not counted
+in Rust (comments are not compiled), but is counted in strings and code.
 """
 
 import argparse
 import bisect
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 
-CHECKER_VERSION = "1.0.0"
+CHECKER_VERSION = "1.1.0"
 GIT_BIN = "/usr/bin/git"
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -48,14 +59,25 @@ NUL = "\x00"
 
 ATTR_TEST_RE = re.compile(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]')
 ATTR_FAULT_RE = re.compile(r'#\[\s*cfg\s*\(\s*feature\s*=\s*"test-fault"\s*\)\s*\]')
+ATTR_NOT_FAULT_RE = re.compile(r'#\[\s*cfg\s*\(\s*not\s*\(\s*feature\s*=\s*"test-fault"\s*\)\s*\)\s*\]')
+ATTR_FAULT_FN_TMPL = (
+    r'#\[\s*cfg\s*\(\s*feature\s*=\s*"test-fault"\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*'
+    r'(?:pub(?:\([^)]*\))?\s+)?fn\s+%s\s*\('
+)
 INNER_GATE_RE = re.compile(r'#!\[\s*cfg\s*\(\s*(?:test|feature\s*=\s*"test-fault")\s*\)\s*\]')
 # Tokens that start a comment, a string, a char literal or a lifetime, or a raw string.
 RUST_TOKEN_RE = re.compile(r'//|/\*|\bb"|"|\bb\'|\'|\b(?:br|r)(?P<h>#*)"')
 # Element-level attribute detection: a struct field or an enum variant follows the attribute.
 FIELD_AFTER_RE = re.compile(r'\s*(?:pub(?:\([^)]*\))?\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:(?!:)')
 VARIANT_AFTER_RE = re.compile(r'\s*[A-Z][A-Za-z0-9_]*\s*[,}(]')
+FN_HEAD_RE = re.compile(
+    r'\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\('
+)
 FEATURES_HEADER_RE = re.compile(r'^\[features\]\s*(?:#.*)?$')
 DEFAULT_KEY_RE = re.compile(r'^default\s*=')
+CARGO_SECTION_RE = re.compile(r'^\[\s*([^\]]+?)\s*\]')
+CARGO_KEY_RE = re.compile(r'^["\']?([A-Za-z0-9_.\-]+)["\']?\s*=')
+CARGO_DEV_SECTION_RE = re.compile(r'^(?:target\..+\.)?dev-dependencies(?:\..+)?$')
 
 
 class CheckError(Exception):
@@ -87,13 +109,29 @@ def load_manifest():
             manifest = json.loads(handle.read().decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise CheckError("manifest unreadable (%s)" % exc.__class__.__name__)
-    for key in ("manifest_version", "identifiers", "allowed_locations", "s7_sections", "packaging_recipes", "structural"):
+    required = (
+        "manifest_version", "identifiers", "allowed_locations", "s7_sections",
+        "packaging_recipes", "structural", "cargo_feature_rule", "exact_allowances", "named_blocks",
+        "line_allowances",
+    )
+    for key in required:
         if key not in manifest:
             raise CheckError("manifest missing key %s" % key)
     ids = [entry["id"] for entry in manifest["identifiers"]]
     if len(ids) != len(set(ids)):
         raise CheckError("manifest has duplicate identifier ids")
+    for rule in manifest["line_allowances"]:
+        for key in ("path", "identifier", "line_text", "max_hits"):
+            if key not in rule:
+                raise CheckError("line_allowances entry missing %s" % key)
+        if rule["identifier"] not in ids:
+            raise CheckError("line_allowances names an identifier that is not in the manifest")
     return manifest
+
+
+def line_digest(text):
+    """sha256 of the line text with leading and trailing whitespace removed."""
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
 
 def compile_identifiers(manifest):
@@ -236,6 +274,21 @@ def match_brace(code, j):
     return len(code) - 1
 
 
+def match_paren(code, j):
+    depth = 0
+    k = j
+    while k < len(code):
+        c = code[k]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    return None
+
+
 def prev_code_char(code, idx):
     j = idx - 1
     while j >= 0 and (code[j].isspace() or code[j] == NUL):
@@ -304,6 +357,78 @@ def rust_gate_intervals(masked, code):
     return intervals
 
 
+def norm_params(text):
+    parts = []
+    depth = 0
+    cur = []
+    for c in text:
+        if c in "([<":
+            depth += 1
+        elif c in ")]>":
+            depth -= 1
+        if c == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+    if "".join(cur).strip():
+        parts.append("".join(cur))
+    out = []
+    for part in parts:
+        part = re.sub(r"\s+", "", part)
+        if not part:
+            continue
+        if ":" in part:
+            part = part.split(":", 1)[1]  # drop the parameter name, keep the type
+        out.append(part)
+    return out
+
+
+def fn_signature(code, paren):
+    """Return (params, return_type, open_brace, close_brace) for the fn whose '(' is at paren,
+    or None when the item has no body."""
+    rp = match_paren(code, paren)
+    if rp is None:
+        return None
+    brace = code.find("{", rp + 1)
+    semi = code.find(";", rp + 1)
+    if brace < 0 or (0 <= semi < brace):
+        return None
+    ret = re.sub(r"\s+", "", code[rp + 1:brace])
+    return norm_params(code[paren + 1:rp]), ret, brace, match_brace(code, brace)
+
+
+def form2_intervals(masked, code):
+    """Form 2: #[cfg(not(feature = "test-fault"))] on an empty fn whose signature equals the
+    test-fault-gated fn of the same name in the same file. The whole item is allowed."""
+    intervals = []
+    for m in ATTR_NOT_FAULT_RE.finditer(masked):
+        start = m.start()
+        if code[start] == NUL:
+            continue
+        head = FN_HEAD_RE.match(code, m.end())
+        if head is None:
+            continue
+        name = head.group(1)
+        sig = fn_signature(code, head.end() - 1)
+        if sig is None:
+            continue
+        params, ret, brace, close = sig
+        if code[brace + 1:close].strip(" \t\r\n" + NUL):
+            continue  # body is not empty
+        matched = False
+        for cm in re.finditer(ATTR_FAULT_FN_TMPL % re.escape(name), masked):
+            if code[cm.start()] == NUL:
+                continue
+            csig = fn_signature(code, cm.end() - 1)
+            if csig is not None and csig[0] == params and csig[1] == ret:
+                matched = True
+                break
+        if matched:
+            intervals.append((start, close + 1))
+    return intervals
+
+
 def rust_file_is_test_only(masked, code):
     for m in INNER_GATE_RE.finditer(masked):
         if code[m.start()] != NUL:
@@ -316,6 +441,63 @@ def in_intervals(pos, intervals):
         if start <= pos < end:
             return True
     return False
+
+
+def named_block_intervals(text, manifest, path):
+    out = []
+    for block in manifest["named_blocks"]:
+        if block["path"] != path:
+            continue
+        m = re.search(block["start_regex"], text, re.M)
+        if m is None:
+            continue
+        depth = 0
+        opened = False
+        end = None
+        j = m.end()
+        while j < len(text):
+            c = text[j]
+            if c in "([{":
+                depth += 1
+                opened = True
+            elif c in ")]}":
+                depth -= 1
+                if opened and depth == 0:
+                    end = j + 1
+                    break
+            elif c == "\n" and not opened:
+                end = j
+                break
+            j += 1
+        if end is None:
+            end = len(text)
+        out.append((m.start(), end))
+    return out
+
+
+def cargo_allowed_lines(text, manifest):
+    rule = manifest["cargo_feature_rule"]
+    allowed = set()
+    section = ""
+    cur_key = ""
+    for idx, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            head = CARGO_SECTION_RE.match(line)
+            section = head.group(1) if head else ""
+            cur_key = ""
+            continue
+        key = CARGO_KEY_RE.match(line)
+        if key:
+            cur_key = key.group(1)
+        if section == "features":
+            if cur_key != rule["features_excluded_key"]:
+                allowed.add(idx)
+        elif rule["dev_dependency_sections"] and CARGO_DEV_SECTION_RE.match(section):
+            allowed.add(idx)
+    return allowed
 
 
 def allowed_location(path, manifest):
@@ -385,27 +567,58 @@ def cargo_default_lines(text, forbidden):
     return found
 
 
-def scan_rust_or_text(path, text, compiled, manifest):
+def exact_budget(path, manifest):
+    budget = {}
+    for rule in manifest["exact_allowances"]:
+        if rule["path"] == path:
+            budget[rule["identifier"]] = budget.get(rule["identifier"], 0) + int(rule["max_hits"])
+    return budget
+
+
+def scan_text(path, text, compiled, manifest):
     hits = []
     if path.endswith(".rs"):
         masked, code = rust_views(text)
         if rust_file_is_test_only(masked, code):
             return hits
-        gates = rust_gate_intervals(masked, code)
+        allowed = rust_gate_intervals(masked, code) + form2_intervals(masked, code)
         scan = masked
     else:
-        gates = []
+        allowed = []
         scan = text
+    allowed += named_block_intervals(text, manifest, path)
+    cargo_lines = cargo_allowed_lines(text, manifest) if os.path.basename(path) == "Cargo.toml" else set()
+    cargo_ident = manifest["cargo_feature_rule"]["identifier"]
     s7 = s7_line_range(path, text, manifest)
+    budget = exact_budget(path, manifest)
+    line_rules = [rule for rule in manifest["line_allowances"] if rule["path"] == path]
+    line_budget = [int(rule["max_hits"]) for rule in line_rules]
+    line_digests = [line_digest(rule["line_text"]) for rule in line_rules]
+    text_lines = text.split("\n")
     newlines = [m.start() for m in re.finditer("\n", scan)]
     for ident, regex in compiled:
         for m in regex.finditer(scan):
             pos = m.start()
-            if gates and in_intervals(pos, gates):
+            if allowed and in_intervals(pos, allowed):
                 continue
             line_idx = bisect.bisect_right(newlines, pos)
             if s7 is not None and s7[0] <= line_idx < s7[1]:
                 continue
+            if ident == cargo_ident and (line_idx + 1) in cargo_lines:
+                continue
+            if budget.get(ident, 0) > 0:
+                budget[ident] -= 1
+                continue
+            if line_rules:
+                digest = line_digest(text_lines[line_idx])
+                allowed_here = False
+                for k, rule in enumerate(line_rules):
+                    if rule["identifier"] == ident and line_digests[k] == digest and line_budget[k] > 0:
+                        line_budget[k] -= 1
+                        allowed_here = True
+                        break
+                if allowed_here:
+                    continue
             hits.append((path, line_idx + 1, ident))
     return hits
 
@@ -425,6 +638,10 @@ def structural_hits(path, text, manifest):
     return hits
 
 
+def parse_ls_tree_paths(entries):
+    return [(oid, path) for _mode, typ, oid, path in entries if typ == "blob"]
+
+
 def scan(repo, commit_arg):
     if not re.fullmatch(r"[0-9a-f]{7,40}", commit_arg):
         raise CheckError("commit must be 7 to 40 lowercase hexadecimal characters")
@@ -434,14 +651,13 @@ def scan(repo, commit_arg):
     if not re.fullmatch(r"[0-9a-f]{40}", full):
         raise CheckError("commit did not resolve to a full object name")
     entries = parse_ls_tree(run_git(repo, ["ls-tree", "-r", "-z", "--full-tree", full]))
-    blobs = read_blobs(repo, [oid for _mode, typ, oid, _path in entries if typ == "blob"])
+    blob_items = parse_ls_tree_paths(entries)
+    blobs = read_blobs(repo, [oid for oid, _path in blob_items])
     hits = []
-    for _mode, typ, oid, path in entries:
-        if typ != "blob":
-            continue
+    for oid, path in blob_items:
         text = blobs[oid].decode("utf-8", errors="replace")
         if allowed_location(path, manifest) is None:
-            hits.extend(scan_rust_or_text(path, text, compiled, manifest))
+            hits.extend(scan_text(path, text, compiled, manifest))
         hits.extend(structural_hits(path, text, manifest))
     return full, manifest, hits
 

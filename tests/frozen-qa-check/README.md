@@ -1,34 +1,100 @@
 # frozen-qa-check
 
-Frozen-source QA identifier check for conet-node. It answers one question for a
-given commit: do any QA identifiers appear outside the allowed locations?
+Frozen-source QA identifier check for conet-node. For one commit it answers:
+do any QA identifiers appear outside the allowed forms below?
 
 Design:
 
-- Reads only committed objects of the requested commit (`git ls-tree`,
+- Reads only committed objects of the requested commit (`git ls-tree -r -z`,
   `git cat-file --batch`). Never reads the working tree or built artifacts.
 - Python 3 standard library only. Run with `-I`.
 - Identifiers and their sources are in `identifiers.json` (`manifest_version`).
 - Rust comments are ignored (not compiled). Strings and code are counted.
-- A hit is any identifier match outside: `tests/`, `crates/<crate>/tests/`,
-  `scripts/test_*.py`, the S7 section of `deploy/apt/README.md`, and Rust items
-  or blocks gated by `#[cfg(test)]` or `#[cfg(feature = "test-fault")]`.
-- Structural checks: no `default` feature containing `test-fault` in any
-  `Cargo.toml` outside `tests/`; packaging recipes contain neither `--features`
-  nor `test-fault`.
 
-Usage:
+## Allowed forms (the only exemptions)
+
+1. Test-only locations: repo-root `tests/` (including this directory),
+   `crates/<crate>/tests/`, `scripts/test_*.py`, and the S7 section of
+   `deploy/apt/README.md` (from its heading to the next `## ` heading or EOF).
+2. Rust gates: `#[cfg(test)]` and `#[cfg(feature = "test-fault")]` on an item,
+   statement, block, struct field, enum variant or array element; file-level
+   `#![cfg(test)]` or `#![cfg(feature = "test-fault")]` allows the whole file.
+3. Form 1: a fn, item or statement whose whole extent is inside the
+   `test-fault` gate. Statements outside the gate in the same fn are counted.
+4. Form 2: `#[cfg(not(feature = "test-fault"))]` on an empty fn (no statements)
+   whose parameter types and return type equal those of the
+   `#[cfg(feature = "test-fault")]` fn of the same name in the same file. A
+   statement in the no-op body, a signature mismatch or a missing gated
+   counterpart is counted. Other `#[cfg(not(...))]` are never gates.
+5. Cargo.toml outside `tests/`: `test-fault` under `[features]` for any key
+   other than `default`, and anywhere in a `[dev-dependencies]` table (plain or
+   target-specific). `test-fault` under `[dependencies]` or any other table is
+   counted.
+6. Exact allowances (`exact_allowances`): one file path, one identifier, and a
+   `max_hits` count. Path and identifier only; no content binding.
+7. Named block (`named_blocks`): the definition block of `TEST_INPUT_MARKERS`
+   in `scripts/build_deb.py`, located by name and read to its matching bracket.
+8. Line allowances (`line_allowances`): one file path, one identifier, one
+   exact stripped line text, and a `max_hits` count. The manifest stores the
+   expected line text (`line_text`), not a hash value. At run time the checker
+   takes sha256 of `line_text` and of the actual stripped line and compares
+   them. A changed line stops the allowance and the line is counted again.
+
+Not allowed (counted): the test-override parameters and their refusal branches
+in `crates/si-signer` (`VALUE_FLAGS`, `TEST_HOOK_FLAGS`, `test_hook_flag`,
+`#[cfg(not(feature = "test-fault"))]` refusals); any other `#[cfg_attr(...)]`
+form; `injected_read_fault` declarations and calls in `store.rs` (no rule
+allows them; J1226 item 1).
+
+## Allowance register
+
+Every allowance in the manifest is listed here with its basis (J1212 or J1226),
+the location at baseline 45c5ab32, and the binding.
+
+| # | Allowance | Basis | Location (45c5ab32) | Binding |
+|---|---|---|---|---|
+| 1 | `tests/`, `crates/*/tests/`, `scripts/test_*.py` | CHK1 | — | path |
+| 2 | S7 section, `deploy/apt/README.md` | CHK1 | 265–285 | heading line |
+| 3 | Rust gates `cfg(test)`, `cfg(feature = "test-fault")` | CHK1 | per item | attribute |
+| 4 | Form 1: whole item inside the gate | J1212 | — | gate extent |
+| 5 | Form 2: empty `cfg(not)` no-op with matching signature | J1212 | `atomic.rs:69–71` | signature equals gated fn |
+| 6 | Cargo `test-fault` in non-default `[features]` and `[dev-dependencies]` | J1212 | `conet-node/Cargo.toml:11,46`; `si-signer/Cargo.toml:15,36` | table name |
+| 7 | `tools/mixnet/run.sh` `test-fault` ×1 | J1212 | `:32` | path + identifier + max_hits 1 |
+| 8 | `tools/mixnet/run.sh` `--insecure-dev-keys` ×1 | J1212 | `:62` | path + identifier + max_hits 1 |
+| 9 | `scripts/build_deb.py` `TEST_INPUT_MARKERS` definition block | J1212 | `:40` | name `^TEST_INPUT_MARKERS\s*=`, to matching bracket |
+| 10 | `atomic.rs` `fault("before_link");` | J1226 item 2 | `:123` | line text, sha256 compared, max_hits 1 |
+| 11 | `atomic.rs` `fault("after_link");` | J1226 item 2 | `:128` | line text, sha256 compared, max_hits 1 |
+| 12 | `main.rs` `#[cfg_attr(feature = "test-fault", allow(dead_code))]` (this exact attribute only) | J1226 item 3 | `:74`, `:86` | line text, sha256 compared, max_hits 2 |
+
+Not allowed by any rule: `store.rs` `injected_read_fault` (J1226 item 1: the
+product code is changed by TF4d, and the checker counts it as is).
+
+Identifiers added by J1226 item 4 (RP1 finding, candidate EV1): `--evidence-log`
+and `evidence.jsonl`. They are counted like other QA identifiers; tests under
+`tests/` and `crates/*/tests/` are allowed. Product removal (EV1) is done by
+another seat; this manifest only adds the identifiers.
+
+## Structural checks
+
+- D1: `default` in any `Cargo.toml` outside `tests/` containing `test-fault`.
+- D2: packaging recipes (`scripts/build_*.py`, `scripts/build[-_]*.sh`,
+  `build[-_]*.sh`, `deploy/**/*.sh|py`, `.github/workflows/*.yml`) containing
+  `--features` or `test-fault`.
+
+Structural hits are reported as `structural:<rule>`.
+
+## Usage
 
 ```
 /usr/bin/python3 -I tests/frozen-qa-check/check.py --repo <git-repo> --commit <sha>
 ```
 
 Exit status: 0 no hits; 1 one or more hits; 2 usage or git error (fail closed).
-Output: a header with checker and manifest versions, the commit, and the hit
-count; one `HIT <file>:<line> <identifier>` line per hit (contents are never
-printed); a `RESULT` line.
+Output: a header with checker and manifest versions, the full commit, and the
+hit count; one `HIT <file>:<line> <identifier>` line per hit (line contents are
+never printed); a `RESULT` line.
 
-Negative controls:
+Negative controls (positive and negative fixtures for every form above):
 
 ```
 /usr/bin/python3 -I tests/frozen-qa-check/selftest.py
@@ -37,6 +103,37 @@ Negative controls:
 Each control builds a throwaway git repository in a tempfile directory and
 removes it afterwards.
 
-Maintenance: add or change an entry in `identifiers.json` in the same commit
-that introduces a new QA code type. Do not rename, split or move identifiers to
-pass the check.
+## Formal freeze: pinned byte binding
+
+A freeze decision uses the checker and manifest from the checker's own commit,
+not from a working tree. Take both files from that commit, run them, and record
+their sha256 in the receipt:
+
+```
+git archive <checker-commit> tests/frozen-qa-check -o <task-dir>/pinned.tar
+/usr/bin/tar -xf <task-dir>/pinned.tar -C <task-dir>/pinned
+/usr/bin/shasum -a 256 <task-dir>/pinned/tests/frozen-qa-check/check.py <task-dir>/pinned/tests/frozen-qa-check/identifiers.json
+/usr/bin/python3 -I <task-dir>/pinned/tests/frozen-qa-check/check.py --repo <repo> --commit <target-commit>
+```
+
+`git show <checker-commit>:tests/frozen-qa-check/check.py` (and the same for
+`identifiers.json`) is an equivalent way to extract each file. Run only the
+extracted copy; do not run `check.py` from the working tree for a freeze.
+
+## Decisions on record
+
+- `tools/mixnet/run.sh` does not move. `.github/workflows/mixnet.yml:46` runs
+  `tools/mixnet/run.sh`, so only the exact allowances 7 and 8 apply. Move it
+  into `tests/` in a later version, because mixnet.yml references it.
+- `tools/webrtc-browser-test` moved to `tests/webrtc-browser-test` (no workflow
+  references it; the directory's own relative paths were updated).
+- The `atomic.rs` fault points (register rows 10 and 11) and the `cfg_attr`
+  attribute (row 12) are allowed only by line text, per J1226. Other call
+  sites and other `cfg_attr` forms are counted.
+
+## Maintenance
+
+Add or change an entry in `identifiers.json` in the same commit that introduces
+a new QA code type. Do not rename, split or move identifiers to pass the check.
+Every new allowance needs a register row in this file with its basis, location
+and binding.
