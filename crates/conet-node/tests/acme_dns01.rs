@@ -5,7 +5,9 @@
 #[allow(dead_code)]
 mod common;
 
-use common::pebble::{bins, client, start, Pebble};
+use common::pebble::{
+    bins, client, free_port, start, start_on_with_authz_reuse, write_pki, Pebble,
+};
 use conet_node::acme_dns::{
     self, issue, load_cached, verify_dns01_request, CertSlot, Dns01Opts, DnsDaemon, IssueError,
 };
@@ -443,9 +445,6 @@ async fn one_issuance_per_renewal_window_and_none_while_the_cache_write_fails() 
     // Short windows: wait 8 s, then renewal is due 2 s from now.
     tokio::time::sleep(Duration::from_secs(8)).await;
     o.renew_before = Duration::from_secs((c1 - unix_now() - 2) as u64);
-    // Each renewal here gets a new ACME account. With the old one the CA may reuse its valid
-    // authorization: then no TXT record is set and the order waits for a challenge that never comes.
-    std::fs::remove_file(o.cache.join("dns01-account.json")).unwrap();
     let slot = Arc::new(CertSlot::default());
     let status = Arc::new(CertStatus::default());
     let task = tokio::spawn(acme_dns::run_with_status(
@@ -487,7 +486,6 @@ async fn one_issuance_per_renewal_window_and_none_while_the_cache_write_fails() 
     );
 
     // Window 2 is the next one. Its cache write fails: the key file becomes a directory.
-    std::fs::remove_file(o.cache.join("dns01-account.json")).unwrap();
     let blocker = o.cache.join("dns01-key.pem");
     std::fs::remove_file(&blocker).unwrap();
     std::fs::create_dir_all(&blocker).unwrap();
@@ -533,6 +531,68 @@ async fn one_issuance_per_renewal_window_and_none_while_the_cache_write_fails() 
         "the certificate is served from memory"
     );
     let line = status.render(unix_now());
+    assert!(line.contains("cert_failures=0 "), "{line}");
+}
+
+/// Renewal through Pebble's authorization reuse (`PEBBLE_AUTHZREUSE=100`): the account keeps its
+/// valid authorization, so the renewal order can finish without a new TXT record. Success is judged
+/// by the renewed certificate in the cache and the status line, not by counting TXT records.
+#[tokio::test(flavor = "multi_thread")]
+async fn renewal_reuse_path_issues_a_new_certificate() {
+    let Some((pebble, chall)) = bins() else {
+        eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
+        return;
+    };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    write_pki(dir.path());
+    let (acme, tls) = (free_port(), free_port());
+    let p = start_on_with_authz_reuse(dir.path(), &pebble, &chall, acme, tls, 100).await;
+    let node = Arc::new(wallet("nodeA"));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let url = mock_daemon(p.chall_mgmt.clone(), node.address(), accepted.clone()).await;
+    let daemon = || DnsDaemon::new(&url, KEY_ID, &node.address(), node.clone());
+    let mut o = opts(&p, dir.path().join("cache"), &url);
+
+    // Issuance 1: no cache and no earlier authorization, so it is issued through TXT records.
+    let task = tokio::spawn(acme_dns::run_with_status(
+        o.clone(),
+        daemon(),
+        Arc::new(CertSlot::default()),
+        Arc::new(CertStatus::default()),
+    ));
+    wait_until(60, "the first certificate is cached", || {
+        load_cached(&o).is_some()
+    })
+    .await;
+    task.abort();
+    let c1 = load_cached(&o).unwrap().not_after;
+
+    // Renewal is due 2 s from now. The account is kept, so the CA can reuse its valid authorization.
+    o.renew_before = Duration::from_secs((c1 - unix_now() - 2) as u64);
+    let status = Arc::new(CertStatus::default());
+    let task = tokio::spawn(acme_dns::run_with_status(
+        o.clone(),
+        daemon(),
+        Arc::new(CertSlot::default()),
+        status.clone(),
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !matches!(load_cached(&o), Some(c) if c.not_after != c1) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the renewal on the reuse path is cached within 60 s: status {}",
+            status.render(unix_now())
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.abort();
+    let renewed = load_cached(&o).unwrap();
+    let line = status.render(unix_now());
+    assert!(
+        line.contains(&format!("cert_not_after={}", iso_utc(renewed.not_after))),
+        "{line}"
+    );
     assert!(line.contains("cert_failures=0 "), "{line}");
 }
 
