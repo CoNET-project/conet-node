@@ -118,11 +118,12 @@ fn read_array(path: &Path, f: &mut dyn FnMut(String)) -> Result<usize, String> {
     Ok(non_string)
 }
 
+/// Per key: (inflight path, new-file path) of a TS mailbox file pair.
+type TsFileSlots = BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>;
+
 /// The mailbox files of a TS data directory, grouped by key: (inflight path, new-file path).
-fn ts_files(
-    dir: &Path,
-) -> Result<BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>, MigrateError> {
-    let mut out: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
+fn ts_files(dir: &Path) -> Result<TsFileSlots, MigrateError> {
+    let mut out: TsFileSlots = BTreeMap::new();
     for e in fs::read_dir(dir).map_err(MigrateError::Dir)? {
         let e = e.map_err(MigrateError::Dir)?;
         let Some(name) = e.file_name().to_str().map(str::to_string) else {

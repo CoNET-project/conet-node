@@ -294,10 +294,10 @@ async fn measure_post_ack_semantics() {
     let m = enc(30, "unit first", &user);
     let h = armor_hash(&m);
     let r1 = mb.deliver_report(&uk, stored(&m));
-    line("1 first", "deliver_report", &r1);
+    line("1 first", "deliver_report", r1);
     line("1 first", "rows", count(&store));
     let r2 = mb.deliver_report(&uk, stored(&m));
-    line("2 duplicate", "deliver_report", &r2);
+    line("2 duplicate", "deliver_report", r2);
     line("2 duplicate", "rows", count(&store));
     // a failed store cannot be injected reliably at this level (truncating the file under an open redb handle does not fail the write):
     // see measure_real_write_failure, which fills a small volume

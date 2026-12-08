@@ -58,7 +58,7 @@ fn unacknowledged_messages_survive_a_restart() {
 }
 
 /// 2. The 2001st message for one key (and every later one) is accepted, and the oldest message is still there:
-/// no message is silently dropped to make room, and the report of each delivery says Stored.
+///    no message is silently dropped to make room, and the report of each delivery says Stored.
 #[test]
 fn the_2001st_message_is_accepted_and_the_oldest_is_kept() {
     let dir = tempfile::tempdir().unwrap();
@@ -194,7 +194,7 @@ impl MailboxStore for FailingStore {
 }
 
 /// 4. A message the store REFUSED (a real storage failure) is refused as a whole: it is not written to a live listen and not pushed, so the sender's retry
-/// is the only delivery and the receiver never sees a message that the sender was told failed.
+///    is the only delivery and the receiver never sees a message that the sender was told failed.
 #[test]
 fn a_refused_message_is_not_delivered_live_or_pushed() {
     use conet_node::mailbox::Listener;

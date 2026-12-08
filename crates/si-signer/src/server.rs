@@ -474,26 +474,6 @@ impl Signer {
     }
 }
 
-#[cfg(test)]
-mod validator_heartbeat_signer_tests {
-    use super::*;
-
-    #[test]
-    fn signs_only_the_fixed_validator_heartbeat_message() {
-        let key = eth::EthKey::from_hex(&format!("0x{}", "00".repeat(31) + "01")).unwrap();
-        let target = "0xAABBCCDDEEFF0011223344556677889900AABBCC";
-        let Response::Ok { value } = sign_validator_heartbeat(&key, 42, target) else {
-            panic!("valid heartbeat refused");
-        };
-        let text = sp::validator_heartbeat_text(42, target).unwrap();
-        assert_eq!(eth::recover_message(&text, &value).unwrap(), key.address());
-        assert!(matches!(
-            sign_validator_heartbeat(&key, 42, "not-an-address"),
-            Response::Refused { reason } if reason == "validator_heartbeat_fields"
-        ));
-    }
-}
-
 impl Signer {
     /// Ask the quota ledger; logs warnings and refusals by bucket only.
     fn charge(&self, intent: &Intent, now: u64) -> Result<(), String> {
@@ -559,4 +539,24 @@ async fn one(mut stream: UnixStream, signer: Arc<Signer>) -> std::io::Result<()>
         },
     };
     stream.write_all(&proto::encode(&resp)).await
+}
+
+#[cfg(test)]
+mod validator_heartbeat_signer_tests {
+    use super::*;
+
+    #[test]
+    fn signs_only_the_fixed_validator_heartbeat_message() {
+        let key = eth::EthKey::from_hex(&format!("0x{}", "00".repeat(31) + "01")).unwrap();
+        let target = "0xAABBCCDDEEFF0011223344556677889900AABBCC";
+        let Response::Ok { value } = sign_validator_heartbeat(&key, 42, target) else {
+            panic!("valid heartbeat refused");
+        };
+        let text = sp::validator_heartbeat_text(42, target).unwrap();
+        assert_eq!(eth::recover_message(&text, &value).unwrap(), key.address());
+        assert!(matches!(
+            sign_validator_heartbeat(&key, 42, "not-an-address"),
+            Response::Refused { reason } if reason == "validator_heartbeat_fields"
+        ));
+    }
 }

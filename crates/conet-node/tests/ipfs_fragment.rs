@@ -468,7 +468,7 @@ async fn redirects_are_not_followed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_body_and_a_silent_service_are_bounded() {
     use conet_node::ipfs_fragment::MAX_OBJECT_BYTES;
-    assert!(MAX_OBJECT_BYTES < 5 * 1024 * 1024);
+    const { assert!(MAX_OBJECT_BYTES < 5 * 1024 * 1024) };
     let f = start(Mode::BigBody).await;
     assert_eq!(
         client(&f).put_verified(&synthetic(200)).await,

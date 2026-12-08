@@ -16,10 +16,13 @@ const CHANNEL_CAPACITY: usize = 4;
 const MAX_LISTENERS: usize = 100_000;
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Wallet → (listener id, sender) for each registered mining SSE listener.
+type ListenerMap = HashMap<String, (u64, mpsc::Sender<Vec<u8>>)>;
+
 #[derive(Default)]
 pub struct MiningLiveness {
     next_id: AtomicU64,
-    listeners: Mutex<HashMap<String, (u64, mpsc::Sender<Vec<u8>>)>>,
+    listeners: Mutex<ListenerMap>,
 }
 
 impl MiningLiveness {

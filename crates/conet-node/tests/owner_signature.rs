@@ -103,13 +103,8 @@ impl Push for RecordingPush {
 struct Net {
     g: Value,
     a: SocketAddr,
-    push: Arc<RecordingPush>,
     store_b: Arc<MemoryStore>,
     user_key: String,
-    health: SocketAddr,
-    b_key: String,
-    ev_a: std::path::PathBuf,
-    ev_b: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -168,20 +163,14 @@ async fn start() -> Net {
     cb.mailbox = Arc::new(Mailbox::new(store_b.clone(), push.clone()));
     let cb = Arc::new(cb);
     let lh = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let health = lh.local_addr().unwrap();
     tokio::spawn(server::serve_health(lh, cb.clone()));
     tokio::spawn(server::serve(la, Arc::new(ca)));
     tokio::spawn(server::serve(lb, cb));
     Net {
         g,
         a: aa,
-        push,
         store_b,
         user_key,
-        health,
-        b_key: idb.clone(),
-        ev_a,
-        ev_b,
         _dir: dir,
     }
 }
@@ -258,26 +247,6 @@ struct Listen {
 }
 
 impl Listen {
-    async fn connect(n: &Net, seed: u8) -> Self {
-        let key = [seed; 32];
-        let cmd = json!({ "command": "mailbox_listen", "walletAddress": n.g["wallets"]["client"]["address"], "streamKey": B64.encode(key), "timestamp": now() });
-        let s = open(n.a, &command(&n.g, "client", cmd, seed)).await;
-        let mut l = Self {
-            s,
-            key,
-            buf: String::new(),
-        };
-        let hs = l.next().await.expect("handshake");
-        assert_eq!(hs["kind"], "mailbox");
-        assert_eq!(
-            hs["nodeWallet"],
-            n.g["wallets"]["nodeB"]["address"]
-                .as_str()
-                .unwrap()
-                .to_lowercase()
-        );
-        l
-    }
     /// Next opened frame, or None after 2 s without one.
     async fn next(&mut self) -> Option<Value> {
         loop {

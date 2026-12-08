@@ -263,7 +263,7 @@ fn import_crash_midway_then_rerun_loses_nothing_and_duplicates_nothing() {
     let durable = armors(&s, K1).len();
     println!("MEASURE messages durable after the kill: {durable} of {FIXTURE_N}");
     assert!(
-        durable >= CRASH_AFTER - 1 && durable < FIXTURE_N,
+        (CRASH_AFTER - 1..FIXTURE_N).contains(&durable),
         "a durable prefix survived: {durable}"
     );
     assert_eq!(armors(&s, K1), all[..durable], "a clean prefix, in order");

@@ -144,6 +144,9 @@ struct Row {
     saved_at: u64,
 }
 
+/// Rows read for one key, plus the sequence numbers of rows that failed their check.
+type RowsAndDamaged = (Vec<(u64, Row)>, Vec<u64>);
+
 /// The mailbox database. After a real I/O error redb refuses every later write on the same handle (`PreviousIo`) until the file is opened again; the store
 /// therefore keeps the handle behind a lock and, on such an error, reopens the EXISTING file itself: one writer at a time (the reopen holds the exclusive lock),
 /// at most `reopen_limit` attempts within `reopen_window`, and the failed operation is retried once on the new handle (its duplicate check runs again, so a write that
@@ -405,7 +408,7 @@ impl DiskStore {
         Ok(())
     }
 
-    fn rows_in(db: &Database, key: &str) -> Result<(Vec<(u64, Row)>, Vec<u64>), redb::Error> {
+    fn rows_in(db: &Database, key: &str) -> Result<RowsAndDamaged, redb::Error> {
         let r = db.begin_read()?;
         let t = r.open_table(MSGS)?;
         let (mut out, mut damaged) = (vec![], vec![]);
