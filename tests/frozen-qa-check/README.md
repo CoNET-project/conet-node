@@ -43,13 +43,19 @@ Design:
    of the same name directly under `#[cfg(feature = "test-fault")]` (other
    attributes may sit in between). The checker tests this itself; without the
    gated fn the line is counted.
+   With `requires_gated_twin_head` (J1270 item 1), the line must be
+   `#[cfg(not(feature = "test-fault"))]`. The item after it must have the same
+   declaration head as an item directly under `#[cfg(feature = "test-fault")]`
+   in the same file. The head is the text before the first `=`, `{` or `;`
+   outside `()` and `[]`, with whitespace removed; other attributes may sit in
+   between. Without a matching twin the line is counted. Head-checked entries
+   are tried before plain entries with the same line text.
 
 Not allowed (counted): the test-override parameters and their refusal branches
-in `crates/si-signer` (`VALUE_FLAGS`, `TEST_HOOK_FLAGS`, `test_hook_flag`,
-`#[cfg(not(feature = "test-fault"))]` refusals); any other `#[cfg_attr(...)]`
-form; `injected_read_fault` declarations and calls in `store.rs` outside the
-three gated-twin rows 13–15 (J1239 item 4); the `#[cfg(not(feature = "test-fault"))]`
-attribute on the release no-op in `store.rs`, which no rule allows.
+in `crates/si-signer` (`VALUE_FLAGS`, `TEST_HOOK_FLAGS`, `test_hook_flag`);
+any other `#[cfg(not(feature = "test-fault"))]` line than rows 16–20; any other
+`#[cfg_attr(...)]` form; `injected_read_fault` declarations and calls in
+`store.rs` outside the gated-twin rows 13–15 (J1239 item 4).
 
 ## Allowance register
 
@@ -69,15 +75,20 @@ the location at baseline 45c5ab32, and the binding.
 | 9 | `scripts/build_deb.py` `TEST_INPUT_MARKERS` definition block | J1212 | `:40` | name `^TEST_INPUT_MARKERS\s*=`, to matching bracket |
 | 10 | `atomic.rs` `fault("before_link");` | J1226 item 2 | `:123` | line text, sha256 compared, max_hits 1 |
 | 11 | `atomic.rs` `fault("after_link");` | J1226 item 2 | `:128` | line text, sha256 compared, max_hits 1 |
-| 12 | `main.rs` `#[cfg_attr(feature = "test-fault", allow(dead_code))]` (this exact attribute only) | J1226 item 3 | `:74`, `:86` | line text, sha256 compared, max_hits 2 |
+| 12 | `main.rs` `#[cfg_attr(feature = "test-fault", allow(dead_code))]` (this exact attribute only) | J1226 item 3; J1270 item 2 (max_hits 2 to 3) | `:74`, `:86`; candidate `:131` | line text, sha256 compared, max_hits 3 |
 | 13 | `store.rs` `.injected_read_fault(key)` (read path) | J1239 item 4 | `:373` | line text, sha256 compared, max_hits 1, requires gated twin (`:398`) |
 | 14 | `store.rs` `self.injected_read_fault(&key)?;` (read path) | J1239 item 4 | `:460` | line text, sha256 compared, max_hits 1, requires gated twin (`:398`) |
-| 15 | `store.rs` `fn injected_read_fault(...) -> Result<(), redb::Error> {` (release no-op, body `Ok(())`) | J1239 item 4 | `:414` | line text, sha256 compared, max_hits 1, requires gated twin (`:398`). The `cfg(not)` attribute at `:413` is not covered |
+| 15 | `store.rs` `fn injected_read_fault(...) -> Result<(), redb::Error> {` (release no-op, body `Ok(())`) | J1239 item 4 | `:414` | line text, sha256 compared, max_hits 1, requires gated twin (`:398`). The `cfg(not)` attribute at `:413` is row 16 |
+| 16 | `store.rs` `#[cfg(not(feature = "test-fault"))]` on the release no-op `fn injected_read_fault` | J1270 item 1 (site 2) | candidate `:413` | line text, sha256 compared, max_hits 1, requires gated twin head (`:398`) |
+| 17 | `conet-node/src/main.rs` `#[cfg(not(feature = "test-fault"))]` on `const FAIL_CLOSED_TEST_FLAGS` (release) | J1270 item 1 (site 1) | candidate `:162` | line text, sha256 compared, max_hits 1, requires gated twin head (`:160–161`) |
+| 18 | `si-signer/src/main.rs` `#[cfg(not(feature = "test-fault"))]` before `if has_unknown_option(...)` | J1270 item 2 (site 4) | candidate `:193` | line text, sha256 compared, max_hits 1, plain (no twin check) |
+| 19 | `si-signer/src/main.rs` `#[cfg(not(feature = "test-fault"))]` before `let result = kek::load();` | J1270 item 1 (site 5) | candidate `:210` | line text, sha256 compared, max_hits 1, requires gated twin head (`let result`, `:200–201`) |
+| 20 | `si-signer/src/main.rs` `#[cfg(not(feature = "test-fault"))]` before the real system paths `let (home_base, …) = (` | J1270 item 1 (site 6) | candidate `:241` | line text, sha256 compared, max_hits 1, requires gated twin head (`:225–226`) |
 
-Not allowed by any rule: the `#[cfg(not(feature = "test-fault"))]` attribute on
-the release no-op of `store.rs` `injected_read_fault` (form 2 needs an empty
-body, and this body is `Ok(())`; the checker counts it for `test-fault`). Rows
-13–15 cover only the two call sites and the no-op `fn` line (J1239 item 4).
+Not allowed by any rule: a `#[cfg(not(feature = "test-fault"))]` line that is not
+one of rows 16–20, and any copy of the rows' lines beyond their max_hits. The
+release no-op in `store.rs` (row 16) is allowed only while its item head matches
+the gated twin; the checker counts it for `test-fault` otherwise.
 
 Identifiers added by J1226 item 4 (RP1 finding, candidate EV1): `--evidence-log`
 and `evidence.jsonl`. They are counted like other QA identifiers; tests under
@@ -140,6 +151,12 @@ extracted copy; do not run `check.py` from the working tree for a freeze.
 - The `atomic.rs` fault points (register rows 10 and 11) and the `cfg_attr`
   attribute (row 12) are allowed only by line text, per J1226. Other call
   sites and other `cfg_attr` forms are counted.
+- J1270 (rows 16–20): the four cfg(not) sites that need a twin are bound by
+  line text, count and the head check. Site 4 (row 18) is a plain line
+  allowance as J1270 item 2 sets it. It binds line text and count only, so if
+  its site were removed and an identical line added elsewhere in the same file,
+  the count would not change and the checker could not tell them apart. This is
+  the same limit as rows 10–12.
 
 ## Maintenance
 

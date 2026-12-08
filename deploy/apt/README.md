@@ -195,29 +195,9 @@ legacy files. The explicit legacy Redb tools retain their own recovery requireme
 
 ## Evidence log
 
-The official package does not contain the delivery evidence log. The code is built only with the
-`test-fault` feature, for test suites. `conet-node.service` passes no evidence option, and a release
-binary has no such option, so passing one has no effect. Where the log is enabled (test-fault builds
-only), it writes one JSON line per event with a closed field set:
-UTC time, the node's public route key ID, role (`entry` or `mailbox`), event, and keccak256 hashes of
-the armors handled. It holds no wallet, user key ID, client address, armor text or stream key.
-
-Hashes are `0x` plus 64 lowercase hex, keccak256 over the UTF-8 text.
-
-- `h_raw`: the `data` string of the `/post` exactly as received.
-- `h_recv`: the same after SI normalisation (trimmed, cut after the `-----END PGP MESSAGE-----` line).
-- `h_fwd`: the armor an entry passed on (equal to `h_raw` when passed on unchanged).
-- `h_in`: the armor as the mailbox stored and delivered it (the `data` of the SSE frame); this is the
-  hash in `gossip_delivery_ack` and in the sender's delivery receipt. For mailbox work it is the inner
-  armor, trimmed and cut after its END line; for a bare armor post it is the posted string byte for byte.
-
-`next_node` is the public route key ID (the domain label) of the next-hop node, taken from the node
-table; rows contain no client address, no wallet and no IP address.
-
-Rows: `post` (entry: `h_raw h_recv h_fwd next_node hops len_bucket forward`), `store` (mailbox:
-`h_in stored live_sessions push_enqueued`, plus `h_raw h_recv` of the post that carried it),
-`ack`, `listen_attach` (`instance` = first 8 hex of keccak256(instanceId), `sessions`),
-`online_query`, `start`, `evidence_full`.
+- The official package does not contain the delivery evidence log.
+- `conet-node.service` passes no evidence option.
+- Passing such an option to the official binary is ignored and has no effect.
 
 ## Ports and addresses
 

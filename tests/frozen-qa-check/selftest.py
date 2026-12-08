@@ -89,8 +89,8 @@ def load_s7_anchor():
 
 STORE_PATH = "crates/conet-node/src/store.rs"
 # Shape of the store.rs read fault (J1239 item 4), 1-based lines: 2-5 gated twin, 6-9 cfg(not) no-op,
-# 11 and 16 bound call sites. Line 6 (the cfg(not) attribute) is counted for "test-fault": form 2
-# needs an empty body and the no-op body is Ok(()), so no rule covers that attribute.
+# 11 and 16 bound call sites. Line 6 (the cfg(not) attribute) is allowed by J1270 site 2 while the
+# item after it has the same declaration head as the gated twin (lines 2-3).
 STORE_TWIN = [
     "impl Store {",
     "    #[cfg(feature = \"test-fault\")]",
@@ -126,6 +126,61 @@ STORE_AGAIN_TAIL = [
     "}",
 ]
 STORE_TWIN_LINE = "\n".join(STORE_TWIN) + "\n"
+
+SI_PATH = "crates/si-signer/src/main.rs"
+# J1270 sites 4-6 (1-based): line 2 is the plain cfg(not) of site 4 (no twin). Lines 6-10 are the
+# gated twin of site 5 (head: let result), line 11 is the cfg(not) attribute of site 5, line 12 its item.
+SI_BASE = [
+    "fn run(argv: &[String]) -> i32 {",
+    "    #[cfg(not(feature = \"test-fault\"))]",
+    "    if has_unknown_option(argv) {",
+    "        return 2;",
+    "    }",
+    "    #[cfg(feature = \"test-fault\")]",
+    "    let result = match arg(\"--insecure-kek-file\") {",
+    "        Some(p) => kek::load_from(p),",
+    "        None => kek::load(),",
+    "    };",
+    "    #[cfg(not(feature = \"test-fault\"))]",
+    "    let result = kek::load();",
+    "    let _ = result;",
+    "    0",
+    "}",
+]
+# Same as SI_BASE without the gated twin of site 5 (lines 6-10).
+SI_NO_TWIN = SI_BASE[:5] + SI_BASE[10:]
+# J1270 site 6 (1-based lines 16-25 when appended to SI_BASE): a gated twin and its cfg(not) line
+# with the same head. Sites 5 and 6 share the line text, so they form one budget pool of two heads;
+# the unbound-copy control needs all three sites present, as in the real file.
+SI_SITE6 = [
+    "    #[cfg(feature = \"test-fault\")]",
+    "    let (home_base, root_home) = (",
+    "        PathBuf::from(home_base),",
+    "        PathBuf::from(root_home),",
+    "    );",
+    "    #[cfg(not(feature = \"test-fault\"))]",
+    "    let (home_base, root_home) = (",
+    "        PathBuf::from(\"/home\"),",
+    "        PathBuf::from(\"/root\"),",
+    "    );",
+]
+SI_TWIN_OTHER_FILE = (
+    "fn other() {\n"
+    "    #[cfg(feature = \"test-fault\")]\n"
+    "    let result = match arg(\"--insecure-kek-file\") {\n"
+    "        Some(p) => kek::load_from(p),\n"
+    "        None => kek::load(),\n"
+    "    };\n"
+    "    let _ = result;\n"
+    "}\n"
+)
+CONET_MAIN_PATH = "crates/conet-node/src/main.rs"
+CONET_MAIN_TWIN = (
+    "#[cfg(feature = \"test-fault\")]\n"
+    "const FAIL_CLOSED_TEST_FLAGS: &[&str] = &[\"--evidence-log\"];\n"
+    "#[cfg(not(feature = \"test-fault\"))]\n"
+    "const FAIL_CLOSED_TEST_FLAGS: &[&str] = &[];\n"
+)
 
 CASES = [
     (
@@ -335,9 +390,9 @@ CASES = [
         1,
     ),
     (
-        "line allowance: a third identical cfg_attr exceeds max_hits and is counted",
-        {"crates/si-signer/src/main.rs": "#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst A: u8 = 1;\n#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst B: u8 = 2;\n#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst C: u8 = 3;\n"},
-        {("crates/si-signer/src/main.rs", 5, "test-fault")},
+        "line allowance (J1270 item 2): three identical cfg_attr are allowed, a fourth is counted",
+        {"crates/si-signer/src/main.rs": "#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst A: u8 = 1;\n#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst B: u8 = 2;\n#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst C: u8 = 3;\n#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst D: u8 = 4;\n"},
+        {("crates/si-signer/src/main.rs", 7, "test-fault")},
         1,
     ),
     (
@@ -353,15 +408,15 @@ CASES = [
         0,
     ),
     (
-        "store.rs read fault (J1239 item 4): bound lines with the gated twin are allowed; the cfg(not) attribute is counted",
+        "store.rs read fault (J1239 item 4, J1270 site 2): bound lines and the cfg(not) attribute with a matching twin head are allowed",
         {STORE_PATH: STORE_TWIN_LINE},
-        {(STORE_PATH, 6, "test-fault")},
-        1,
+        set(),
+        0,
     ),
     (
         "store.rs read fault: an unbound new injected_read_fault call is counted",
         {STORE_PATH: "\n".join(STORE_TWIN[:-1] + STORE_UNBOUND_TAIL) + "\n"},
-        {(STORE_PATH, 6, "test-fault"), (STORE_PATH, 19, "injected_read_fault")},
+        {(STORE_PATH, 19, "injected_read_fault")},
         1,
     ),
     (
@@ -378,7 +433,69 @@ CASES = [
     (
         "store.rs read fault: a second copy of a bound call site exceeds max_hits and is counted",
         {STORE_PATH: "\n".join(STORE_TWIN[:-1] + STORE_AGAIN_TAIL) + "\n"},
-        {(STORE_PATH, 6, "test-fault"), (STORE_PATH, 19, "injected_read_fault")},
+        {(STORE_PATH, 19, "injected_read_fault")},
+        1,
+    ),
+    (
+        "J1270 sites 4-6 in place: the plain cfg(not) is allowed once, the cfg(not) with its twin head is allowed",
+        {SI_PATH: "\n".join(SI_BASE) + "\n"},
+        set(),
+        0,
+    ),
+    (
+        "J1270 site 1 in place: the cfg(not) const with its gated twin head is allowed",
+        {CONET_MAIN_PATH: CONET_MAIN_TWIN},
+        set(),
+        0,
+    ),
+    (
+        # The plain site 4 stays in the fixture: without it the plain entry would take the line.
+        "J1270 negative 1: deleting the gated twin counts the cfg(not) line of site 5",
+        {SI_PATH: "\n".join(SI_NO_TWIN) + "\n"},
+        {(SI_PATH, 6, "test-fault")},
+        1,
+    ),
+    (
+        "J1270 negative 2: changing one character of the twin head counts the cfg(not) line",
+        {SI_PATH: "\n".join(SI_BASE[:6] + ["    let results = match arg(\"--insecure-kek-file\") {"] + SI_BASE[7:]) + "\n"},
+        {(SI_PATH, 11, "test-fault")},
+        1,
+    ),
+    (
+        "J1270 negative 3: moving the twin to another file counts the cfg(not) line",
+        {SI_PATH: "\n".join(SI_NO_TWIN) + "\n", "crates/si-signer/src/twin.rs": SI_TWIN_OTHER_FILE},
+        {(SI_PATH, 6, "test-fault")},
+        1,
+    ),
+    (
+        "J1270 negative 4: with sites 4-6 in place, an unbound copy of a twin-checked cfg(not) line is counted",
+        {SI_PATH: "\n".join(SI_BASE + SI_SITE6 + [
+            "",
+            "fn other(argv: &[String]) -> i32 {",
+            "    #[cfg(feature = \"test-fault\")]",
+            "    let result = match arg(\"--insecure-kek-file\") {",
+            "        Some(p) => kek::load_from(p),",
+            "        None => kek::load(),",
+            "    };",
+            "    #[cfg(not(feature = \"test-fault\"))]",
+            "    let result = kek::load();",
+            "    let _ = result;",
+            "    0",
+            "}",
+        ]) + "\n"},
+        {(SI_PATH, 33, "test-fault")},
+        1,
+    ),
+    (
+        "J1270 site 4 negative: a second copy of the plain cfg(not) line in the same file is counted",
+        {SI_PATH: "fn run(argv: &[String]) -> i32 {\n    #[cfg(not(feature = \"test-fault\"))]\n    if has_unknown_option(argv) {\n        return 2;\n    }\n    #[cfg(not(feature = \"test-fault\"))]\n    if has_unknown_option(argv) {\n        return 3;\n    }\n    0\n}\n"},
+        {(SI_PATH, 6, "test-fault")},
+        1,
+    ),
+    (
+        "J1270 site 3 negative: the exact cfg_attr in another file of the same crate is counted",
+        {"crates/si-signer/src/other.rs": "#[cfg_attr(feature = \"test-fault\", allow(dead_code))]\nconst X: u8 = 1;\n"},
+        {("crates/si-signer/src/other.rs", 1, "test-fault")},
         1,
     ),
     (
@@ -391,14 +508,20 @@ CASES = [
 
 
 def check_store_allowances():
-    """The read-fault allowances are fixed at three entries, each bound to a gated twin."""
+    """The store.rs allowances are fixed: three J1239 entries bound by name to a gated twin, and one
+    J1270 site 2 entry bound to the twin's item head."""
     with open(os.path.join(HERE, "identifiers.json"), "rb") as handle:
         manifest = json.loads(handle.read().decode("utf-8"))
     rules = [rule for rule in manifest["line_allowances"] if rule["path"] == STORE_PATH]
-    if len(rules) != 3 or any(rule.get("requires_gated_twin") is not True for rule in rules):
+    by_name = [rule for rule in rules if rule.get("requires_gated_twin") is True]
+    by_head = [rule for rule in rules if rule.get("requires_gated_twin_head") is True]
+    if len(rules) != 4 or len(by_name) != 3 or len(by_head) != 1:
         raise AssertionError(
-            "store.rs read-fault allowances must be exactly 3 entries, each with requires_gated_twin"
+            "store.rs allowances must be exactly 3 requires_gated_twin entries (J1239) "
+            "and 1 requires_gated_twin_head entry (J1270 site 2)"
         )
+    if by_head[0]["identifier"] != "test-fault" or by_head[0]["line_text"] != '#[cfg(not(feature = "test-fault"))]':
+        raise AssertionError("store.rs head-checked allowance must be the cfg(not) attribute line")
 
 
 def main():
@@ -421,7 +544,7 @@ def main():
 
         check_store_allowances()
         passed += 1
-        print("PASS store.rs read-fault allowances are fixed at 3 entries with requires_gated_twin")
+        print("PASS store.rs allowances are fixed: 3 name-twin entries (J1239) and 1 head-twin entry (J1270)")
 
         repo, sha = make_repo(root, "case-error", {"README.md": "x\n"})
         code, hits, _header_ok, _out = run_check(repo, "deadbeef")

@@ -32,6 +32,11 @@ Allowed (not counted):
     a fn of the same name in the same file directly under
     #[cfg(feature = "test-fault")] (other attributes may sit in between). Without
     that gated fn the line is counted.
+  - requires_gated_twin_head (line allowances, J1270 item 1): the line is a
+    #[cfg(not(feature = "test-fault"))] attribute. The item after it must have the
+    same declaration head (the text before its first "=", "{" or ";", whitespace
+    collapsed) as an item directly under #[cfg(feature = "test-fault")] in the same
+    file. Without such a twin the line is counted.
 Not allowed (counted): #[cfg(not(...))] other than form 2; a statement after a
 gated statement in the same function; any identifier in a comment is not counted
 in Rust (comments are not compiled), but is counted in strings and code.
@@ -46,7 +51,7 @@ import re
 import subprocess
 import sys
 
-CHECKER_VERSION = "1.2.0"
+CHECKER_VERSION = "1.3.0"
 GIT_BIN = "/usr/bin/git"
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -130,6 +135,10 @@ def load_manifest():
                 raise CheckError("line_allowances entry missing %s" % key)
         if rule["identifier"] not in ids:
             raise CheckError("line_allowances names an identifier that is not in the manifest")
+        if rule.get("requires_gated_twin_head"):
+            # Only the cfg(not) attribute line has an item after it whose head can be compared.
+            if rule["line_text"].strip() != '#[cfg(not(feature = "test-fault"))]':
+                raise CheckError("requires_gated_twin_head is only for the cfg(not) attribute line")
     return manifest
 
 
@@ -445,6 +454,67 @@ def gated_twin_exists(masked, code, name):
     return False
 
 
+def item_head_at(code, start):
+    """Declaration head of the item that starts at start (code view, strings and comments masked).
+    Further attributes are skipped; the head runs to the first "=", "{", ";" or "}" outside (), [].
+    Whitespace and masked characters are removed. Returns "" when no item follows."""
+    n = len(code)
+    i = start
+    while True:
+        while i < n and code[i] in " \t\r\n":
+            i += 1
+        if not code.startswith("#[", i):
+            break
+        depth = 0
+        j = i + 1
+        while j < n:
+            if code[j] == "[":
+                depth += 1
+            elif code[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= n:
+            return ""
+        i = j + 1
+    depth = 0
+    j = i
+    while j < n:
+        c = code[j]
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and c in "={;}":
+            break
+        j += 1
+    return "".join(ch for ch in code[i:j] if not ch.isspace() and ch != NUL)
+
+
+def gated_twin_head_matches(masked, code, pos):
+    """True when the item after the #[cfg(not(feature = "test-fault"))] attribute that contains pos
+    has the same declaration head (item_head_at) as an item directly under
+    #[cfg(feature = "test-fault")] in this file. Checked by the checker. A file without code
+    (non-Rust) never qualifies."""
+    if code is None:
+        return False
+    end = code.find("]", pos)
+    if end < 0:
+        return False
+    want = item_head_at(code, end + 1)
+    if not want:
+        return False
+    for m in ATTR_FAULT_RE.finditer(masked):
+        if code[m.start()] == NUL:
+            continue
+        if item_head_at(code, m.end()) == want:
+            return True
+    return False
+
+
 def rust_file_is_test_only(masked, code):
     for m in INNER_GATE_RE.finditer(masked):
         if code[m.start()] != NUL:
@@ -611,6 +681,12 @@ def scan_text(path, text, compiled, manifest):
     line_rules = [rule for rule in manifest["line_allowances"] if rule["path"] == path]
     line_budget = [int(rule["max_hits"]) for rule in line_rules]
     line_digests = [line_digest(rule["line_text"]) for rule in line_rules]
+    # Entries that check a twin head are tried before plain entries with the same line text, so a
+    # plain entry cannot use up a hit that only a head-checked entry may allow.
+    line_order = sorted(
+        range(len(line_rules)),
+        key=lambda k: 0 if line_rules[k].get("requires_gated_twin_head") else 1,
+    )
     text_lines = text.split("\n")
     newlines = [m.start() for m in re.finditer("\n", scan)]
     for ident, regex in compiled:
@@ -629,10 +705,13 @@ def scan_text(path, text, compiled, manifest):
             if line_rules:
                 digest = line_digest(text_lines[line_idx])
                 allowed_here = False
-                for k, rule in enumerate(line_rules):
+                for k in line_order:
+                    rule = line_rules[k]
                     if rule["identifier"] != ident or line_digests[k] != digest or line_budget[k] <= 0:
                         continue
                     if rule.get("requires_gated_twin") and not gated_twin_exists(scan, code, ident):
+                        continue
+                    if rule.get("requires_gated_twin_head") and not gated_twin_head_matches(scan, code, pos):
                         continue
                     line_budget[k] -= 1
                     allowed_here = True

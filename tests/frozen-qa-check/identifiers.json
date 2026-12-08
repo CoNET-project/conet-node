@@ -1,5 +1,5 @@
 {
-  "manifest_version": "1.2.0",
+  "manifest_version": "1.3.0",
   "scope": "conet-node Rust tree at one commit: crates/*, tools/*, scripts/*, deploy/*, root build scripts and .github/workflows. Frozen-source scan; not a build.",
   "change_rule": "Add or change an entry in the same commit that introduces a new QA code type (Global dev rules: 合入 main 前拦截 QA 代码, item 5). Never rename, split or move an identifier to pass the check (item 6). Line references are at baseline 45c5ab32.",
   "identifiers": [
@@ -255,10 +255,10 @@
       "path": "crates/si-signer/src/main.rs",
       "identifier": "test-fault",
       "line_text": "#[cfg_attr(feature = \"test-fault\", allow(dead_code))]",
-      "max_hits": 2,
-      "basis": "J1226 item 3",
-      "source": "45c5ab32 crates/si-signer/src/main.rs:74 and :86 (this exact attribute only; other cfg_attr forms are counted)",
-      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; max 2 hits"
+      "max_hits": 3,
+      "basis": "J1226 item 3; J1270 item 2 (max_hits 2 to 3)",
+      "source": "45c5ab32 crates/si-signer/src/main.rs:74 and :86 (this exact attribute only; other cfg_attr forms are counted); candidate merge/candidate-20261208 crates/si-signer/src/main.rs:131, the third exact attribute outside a gate, on fn has_unknown_option",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; max 3 hits"
     },
     {
       "path": "crates/conet-node/src/store.rs",
@@ -289,6 +289,55 @@
       "basis": "J1239 item 4",
       "source": "merge/candidate-20261208 crates/conet-node/src/store.rs:414 (release no-op, body Ok(()) so form 2 does not apply); gated twin at :398. The cfg(not) attribute line at :413 is not covered by this entry",
       "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin: the same file must hold a fn of the same name directly under #[cfg(feature = \"test-fault\")]; any change counts again"
+    },
+    {
+      "path": "crates/conet-node/src/main.rs",
+      "identifier": "test-fault",
+      "line_text": "#[cfg(not(feature = \"test-fault\"))]",
+      "max_hits": 1,
+      "requires_gated_twin_head": true,
+      "basis": "J1270 item 1 (site #1)",
+      "source": "merge/candidate-20261208 crates/conet-node/src/main.rs:162 (release const FAIL_CLOSED_TEST_FLAGS); gated twin const at :161",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin_head: the item after this attribute must have the same declaration head (text before its first = { ; with whitespace removed) as an item directly under #[cfg(feature = \"test-fault\")] in the same file; any change counts again"
+    },
+    {
+      "path": "crates/conet-node/src/store.rs",
+      "identifier": "test-fault",
+      "line_text": "#[cfg(not(feature = \"test-fault\"))]",
+      "max_hits": 1,
+      "requires_gated_twin_head": true,
+      "basis": "J1270 item 1 (site #2)",
+      "source": "merge/candidate-20261208 crates/conet-node/src/store.rs:413 (cfg(not) attribute of the release no-op fn injected_read_fault at :414); gated twin fn at :398",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin_head: the item after this attribute must have the same declaration head as an item directly under #[cfg(feature = \"test-fault\")] in the same file; any change counts again"
+    },
+    {
+      "path": "crates/si-signer/src/main.rs",
+      "identifier": "test-fault",
+      "line_text": "#[cfg(not(feature = \"test-fault\"))]",
+      "max_hits": 1,
+      "basis": "J1270 item 2 (site #4, plain line allowance)",
+      "source": "merge/candidate-20261208 crates/si-signer/src/main.rs:193 (cfg(not) before the if has_unknown_option branch at :194); no twin, not a head-checked entry",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; max 1 hit in this file; any change counts again"
+    },
+    {
+      "path": "crates/si-signer/src/main.rs",
+      "identifier": "test-fault",
+      "line_text": "#[cfg(not(feature = \"test-fault\"))]",
+      "max_hits": 1,
+      "requires_gated_twin_head": true,
+      "basis": "J1270 item 1 (site #5)",
+      "source": "merge/candidate-20261208 crates/si-signer/src/main.rs:210 (cfg(not) before let result = kek::load(), item head let result); gated twin at :200 with the same head",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin_head: the item after this attribute must have the same declaration head as an item directly under #[cfg(feature = \"test-fault\")] in the same file; any change counts again"
+    },
+    {
+      "path": "crates/si-signer/src/main.rs",
+      "identifier": "test-fault",
+      "line_text": "#[cfg(not(feature = \"test-fault\"))]",
+      "max_hits": 1,
+      "requires_gated_twin_head": true,
+      "basis": "J1270 item 1 (site #6)",
+      "source": "merge/candidate-20261208 crates/si-signer/src/main.rs:241 (cfg(not) before the real system paths tuple let (home_base, ...) at :242); gated twin at :225 with the same head",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin_head: the item after this attribute must have the same declaration head as an item directly under #[cfg(feature = \"test-fault\")] in the same file; any change counts again"
     }
   ]
 }
