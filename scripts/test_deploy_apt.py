@@ -240,7 +240,7 @@ LISTENERS_OK = (
 )
 LISTENERS_APACHE_ON_80 = LISTENERS_OK + 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("apache2",pid=700,fd=6))\n'
 ENABLED_TIMER = {"enabled": "enabled", "active": "active"}
-SNAP_ENABLED = {"startup": "enabled", "current": "inactive"}  # a oneshot service reads inactive while idle (.15)
+SNAP_ENABLED = {"startup": "enabled", "current": "inactive"}  # a oneshot service reads inactive while idle (observed on an Ubuntu 26.04 test host)
 MUTATING_VERBS = ("disable", "enable", "start", "stop", "restart", "daemon-reload", "reboot")
 
 
@@ -334,7 +334,7 @@ class FakeHost:
             form = tuple(args[1:])
             if form == ("stop", "--disable", deploy.SNAP_SERVICE):
                 if not self.snap_stop_ignored:
-                    # The oneshot service reads inactive when idle (observed on Ubuntu 26.04, test host .15).
+                    # The oneshot service reads inactive when idle (observed on an Ubuntu 26.04 test host).
                     self.snap.update(startup="disabled", current="inactive")
                     if not self.snap_timer_stays and self.units.get(deploy.SNAP_TIMER) is not None:
                         self.units[deploy.SNAP_TIMER] = dict(enabled="disabled", active="inactive")
@@ -346,8 +346,8 @@ class FakeHost:
                 self.run_snap_timer(enable=False)
 
     def run_snap_timer(self, enable):
-        """Follows the .15 observations: a plain start activates the timer and leaves its enablement as it is,
-        start --enable also enables it. An absent timer unit stays absent."""
+        """Follows the observations on an Ubuntu 26.04 test host: a plain start activates the timer and
+        leaves its enablement as it is; start --enable also enables it. An absent timer unit stays absent."""
         state = self.units.get(deploy.SNAP_TIMER)
         if state is None or self.snap_timer_ignored:
             return
@@ -630,8 +630,10 @@ class CertbotRetire(unittest.TestCase):
                 record["snap_timer"] = damaged
             self.state.write_text(json.dumps(record))
             with self.subTest(snap_timer=damaged):
+                commands_before = len(host.commands)
                 with self.assertRaisesRegex(deploy.DeploymentError, "no recorded snap timer state"):
                     deploy.certbot_retire("restore")
+                self.assertEqual(len(host.commands), commands_before)
                 self.assertEqual(host.changes, apply_changes)
                 self.assertNotIn("restored_at", json.loads(self.state.read_text()))
 
@@ -652,8 +654,10 @@ class CertbotRetire(unittest.TestCase):
         host = self.host(snap=SNAP_ENABLED, snap_timer={"enabled": "disabled", "active": "inactive"})
         deploy.certbot_retire("apply")
         changes_after_apply = host.changes
+        commands_before = len(host.commands)
         with self.assertRaisesRegex(deploy.DeploymentError, "restore refused before any change"):
             deploy.certbot_retire("restore")
+        self.assertEqual(len(host.commands), commands_before)
         self.assertEqual(host.changes, changes_after_apply)
         self.assertNotIn("restored_at", json.loads(self.state.read_text()))
 

@@ -139,7 +139,7 @@ def snap_service_state():
 
 def snap_verdict(state, timer):
     """Startup and the timer decide. The timer is the unit that runs renewals. 'current' is not used: the oneshot
-    service reads inactive while idle (observed on Ubuntu 26.04, test host .15)."""
+    service reads inactive while idle (observed on an Ubuntu 26.04 test host)."""
     if state is None:
         return "absent"
     if state["startup"] == "enabled" or timer_verdict(timer) == "residual":
