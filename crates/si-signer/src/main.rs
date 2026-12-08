@@ -78,6 +78,11 @@ const VALUE_FLAGS: &[&str] = &[
 #[cfg_attr(feature = "test-fault", allow(dead_code))]
 const SWITCHES: &[&str] = &["--allow-bind"];
 
+/// Usage flags. 45c5ab32 answered each with the usage line and exit status 0 (the fall-through arm
+/// of `run`); they keep that behavior, so they belong to the release table as well.
+#[cfg_attr(feature = "test-fault", allow(dead_code))]
+const USAGE_FLAGS: &[&str] = &["--help", "-h", "--version"];
+
 /// Flags that exist only so tests can point `first-start` at a scratch host (a fake passwd file, a
 /// stand-in `systemd-run`, a fake `/proc`, ...). A release build does not contain them and refuses
 /// them like any other unknown option: the program that runs as root must not be steerable away
@@ -119,14 +124,15 @@ fn valueless_flag(args: &[String]) -> Option<&'static str> {
     })
 }
 
-/// True when `args` (after the program name) holds a `--` option that is in neither table. Values
+/// True when `args` (after the program name) holds a `--` option that is in none of `known`. Values
 /// never start with `--` (`arg()` refuses them), so a `--` token is always an option. Only the fact
 /// is reported: the caller prints a fixed message, never the token, which could carry a secret.
+/// Single-dash tokens are not options here, as before.
 #[cfg_attr(feature = "test-fault", allow(dead_code))]
-fn has_unknown_option(args: &[String], value_flags: &[&str], switches: &[&str]) -> bool {
-    args.iter().skip(1).any(|a| {
-        a.starts_with("--") && !value_flags.contains(&a.as_str()) && !switches.contains(&a.as_str())
-    })
+fn has_unknown_option(args: &[String], known: &[&[&str]]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| a.starts_with("--") && !known.iter().any(|t| t.contains(&a.as_str())))
 }
 
 /// `--allow-uid`: the only peer uid the signer accepts. Required for `serve`. Missing, empty,
@@ -180,11 +186,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(flag) = valueless_flag(&argv) {
         return Err(format!("{flag} is given without a value; refusing to start").into());
     }
-    // A release build reads only its own options. Any other `--` option stops the start: a stray
-    // test flag must never be ignored, because first-start would then run against the real system.
-    // The message names neither the option nor its value.
+    // A release build reads only its formal options and the usage flags. Any other `--` option stops
+    // the start: a stray test flag (for example `--passwd-file`) must never be ignored, because
+    // first-start would then run against the real system. The message names neither the option nor
+    // its value.
     #[cfg(not(feature = "test-fault"))]
-    if has_unknown_option(&argv, VALUE_FLAGS, SWITCHES) {
+    if has_unknown_option(&argv, &[VALUE_FLAGS, SWITCHES, USAGE_FLAGS]) {
         return Err("unknown option; this build refuses options it does not read".into());
     }
     // The KEK is read only by the commands that open or seal a keystore (not by `first-start`,
@@ -493,7 +500,7 @@ fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
 mod arg_tests {
     use super::{
         allow_uid_from, arg_in, has_unknown_option, quota_flags, valueless_flag, SWITCHES,
-        VALUE_FLAGS,
+        USAGE_FLAGS, VALUE_FLAGS,
     };
     #[cfg(feature = "test-fault")]
     use super::{test_hook_flag, TEST_HOOK_FLAGS};
@@ -685,13 +692,21 @@ mod arg_tests {
             .collect();
         assert_eq!(release, FORMAL_VALUE_FLAGS);
         assert_eq!(SWITCHES, &["--allow-bind"][..]);
+        assert_eq!(USAGE_FLAGS, &["--help", "-h", "--version"][..]);
+    }
+
+    /// Whether the release table refuses `args`: formal values, the switch and the usage flags are
+    /// known; any other `--` token is not.
+    fn release_refuses(args: &[&str]) -> bool {
+        has_unknown_option(
+            &argv(args),
+            &[&FORMAL_VALUE_FLAGS[..], SWITCHES, USAGE_FLAGS],
+        )
     }
 
     #[test]
-    fn release_refuses_any_option_outside_the_formal_table() {
-        let refused =
-            |args: &[&str]| has_unknown_option(&argv(args), &FORMAL_VALUE_FLAGS, SWITCHES);
-        assert!(!refused(&[
+    fn release_accepts_the_formal_options_and_the_switch() {
+        assert!(!release_refuses(&[
             "bin",
             "serve",
             "--allow-uid",
@@ -701,12 +716,56 @@ mod arg_tests {
             "--allow-bind"
         ]));
         // A single-dash value is a value, not an option.
-        assert!(!refused(&["bin", "serve", "--allow-uid", "-1"]));
-        for hook in TEST_ONLY_FLAGS {
-            assert!(refused(&["bin", "first-start", hook, "x"]), "{hook} accepted");
+        assert!(!release_refuses(&["bin", "serve", "--allow-uid", "-1"]));
+    }
+
+    /// 45c5ab32 answered `--help`, `-h` and `--version` with the usage line and exit status 0; the
+    /// release table keeps them known, so they are never refused (also at any position).
+    #[test]
+    fn release_accepts_help_h_and_version_as_the_baseline_does() {
+        assert!(!release_refuses(&["bin", "--help"]));
+        assert!(!release_refuses(&["bin", "-h"]));
+        assert!(!release_refuses(&["bin", "--version"]));
+        assert!(!release_refuses(&["bin", "serve", "--help"]));
+    }
+
+    #[test]
+    fn release_refuses_an_unlisted_option_without_echoing_it() {
+        assert!(release_refuses(&["bin", "serve", "--password=secret"]));
+        assert!(release_refuses(&["bin", "--bogus-option"]));
+    }
+
+    /// Each of the eight test-only names (the seven hooks and `--insecure-kek-file`) is refused.
+    #[test]
+    fn every_test_only_flag_is_refused_by_the_release_table() {
+        for flag in TEST_ONLY_FLAGS {
+            assert!(
+                release_refuses(&["bin", "first-start", flag, "x"]),
+                "{flag} accepted"
+            );
         }
-        assert!(refused(&["bin", "serve", "--password=secret"]));
-        assert!(refused(&["bin", "--help"]));
+    }
+
+    macro_rules! release_refuses_test_only_option {
+        ($($test:ident => $flag:literal;)*) => {
+            $(
+                #[test]
+                fn $test() {
+                    assert!(release_refuses(&["bin", "first-start", $flag, "x"]), "{} accepted", $flag);
+                }
+            )*
+        };
+    }
+
+    release_refuses_test_only_option! {
+        release_refuses_passwd_file => "--passwd-file";
+        release_refuses_proc_dir => "--proc-dir";
+        release_refuses_systemd_creds => "--systemd-creds";
+        release_refuses_systemd_run => "--systemd-run";
+        release_refuses_ts_home_base => "--ts-home-base";
+        release_refuses_ts_root_home => "--ts-root-home";
+        release_refuses_ts_unit_dirs => "--ts-unit-dirs";
+        release_refuses_insecure_kek_file => "--insecure-kek-file";
     }
 
     #[test]
