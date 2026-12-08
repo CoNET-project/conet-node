@@ -240,7 +240,7 @@ LISTENERS_OK = (
 )
 LISTENERS_APACHE_ON_80 = LISTENERS_OK + 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("apache2",pid=700,fd=6))\n'
 ENABLED_TIMER = {"enabled": "enabled", "active": "active"}
-SNAP_ENABLED = {"startup": "enabled", "current": "active"}
+SNAP_ENABLED = {"startup": "enabled", "current": "inactive"}  # a oneshot service reads inactive while idle (.15)
 MUTATING_VERBS = ("disable", "enable", "start", "stop", "restart", "daemon-reload", "reboot")
 
 
@@ -487,7 +487,7 @@ class CertbotRetire(unittest.TestCase):
         self.assertEqual(host.changes[1:], [(deploy.SYSTEMCTL, "enable", deploy.CERTBOT_TIMER)])
 
     def test_snap_restore_uses_start_enable_when_startup_was_enabled(self):
-        host = self.host(snap=SNAP_ENABLED)
+        host = self.host(snap=SNAP_ENABLED, snap_timer=ENABLED_TIMER)
         deploy.certbot_retire("apply")
         self.assertEqual(deploy.certbot_retire("restore"), 0)
         self.assertEqual(host.changes[1:], [(deploy.SNAP, "start", "--enable", deploy.SNAP_SERVICE)])
@@ -591,7 +591,7 @@ class CertbotRetire(unittest.TestCase):
         self.assertIn("restored_at", json.loads(self.state.read_text()))
 
     def test_snap_restore_readback_mismatch_refuses(self):
-        host = self.host(snap=SNAP_ENABLED)
+        host = self.host(snap=SNAP_ENABLED, snap_timer=ENABLED_TIMER)
         deploy.certbot_retire("apply")
         host.snap_enable_ignored = True
         with self.assertRaisesRegex(deploy.DeploymentError, "startup is disabled after restore"):
@@ -617,6 +617,57 @@ class CertbotRetire(unittest.TestCase):
         deploy.certbot_retire("apply")
         deploy.certbot_retire("restore")
         self.assertEqual(host.changes[1:], [(deploy.SYSTEMCTL, "enable", "--runtime", deploy.CERTBOT_TIMER)])
+
+    def test_restore_refuses_a_record_without_snap_timer_state_before_any_change(self):
+        host = self.host(snap=SNAP_ENABLED, snap_timer=ENABLED_TIMER)
+        deploy.certbot_retire("apply")
+        apply_changes = host.changes
+        for damaged in (None, {}):
+            record = json.loads(self.state.read_text())
+            if damaged is None:
+                del record["snap_timer"]
+            else:
+                record["snap_timer"] = damaged
+            self.state.write_text(json.dumps(record))
+            with self.subTest(snap_timer=damaged):
+                with self.assertRaisesRegex(deploy.DeploymentError, "no recorded snap timer state"):
+                    deploy.certbot_retire("restore")
+                self.assertEqual(host.changes, apply_changes)
+                self.assertNotIn("restored_at", json.loads(self.state.read_text()))
+
+    def test_snap_current_state_is_ignored_when_startup_disabled_and_timer_clean(self):
+        host = self.host(snap={"startup": "disabled", "current": "active"},
+                         snap_timer={"enabled": "disabled", "active": "inactive"})
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertEqual(host.changes, [])
+
+    def test_snap_timer_in_an_unclassifiable_state_refuses(self):
+        host = self.host(snap={"startup": "disabled", "current": "inactive"},
+                         snap_timer={"enabled": "static", "active": "inactive"})
+        with self.assertRaisesRegex(deploy.DeploymentError, "cannot be classified"):
+            deploy.certbot_retire("apply")
+        self.assertEqual(host.changes, [])
+
+    def test_restore_refuses_before_any_command_when_the_recorded_timer_was_not_enabled_and_active(self):
+        host = self.host(snap=SNAP_ENABLED, snap_timer={"enabled": "disabled", "active": "inactive"})
+        deploy.certbot_retire("apply")
+        changes_after_apply = host.changes
+        with self.assertRaisesRegex(deploy.DeploymentError, "restore refused before any change"):
+            deploy.certbot_retire("restore")
+        self.assertEqual(host.changes, changes_after_apply)
+        self.assertNotIn("restored_at", json.loads(self.state.read_text()))
+
+    def test_snap_unit_added_by_a_later_apply_records_its_own_timer_state(self):
+        host = self.host(timer=ENABLED_TIMER)
+        deploy.certbot_retire("apply")
+        host.snap = dict(SNAP_ENABLED)
+        host.units[deploy.SNAP_TIMER] = dict(ENABLED_TIMER)
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        record = json.loads(self.state.read_text())
+        self.assertEqual([item["unit"] for item in record["units"]], [deploy.CERTBOT_TIMER, deploy.SNAP_SERVICE])
+        self.assertEqual((record["snap_timer"]["enabled"], record["snap_timer"]["active"]), ("enabled", "active"))
+        self.assertEqual(deploy.certbot_retire("restore"), 0)
+        self.assertIn("restored_at", json.loads(self.state.read_text()))
 
 
 class JournaldLimit(unittest.TestCase):
@@ -708,7 +759,7 @@ class JournaldLimit(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("max_use=300M", text)
         self.assertIn("current_usage=986.7M", text)
-        self.assertIn("trim archived", text)
+        self.assertIn("deletes its oldest archived logs", text)
         self.assertFalse(self.drop_in.exists())
         self.run.assert_not_called()
 

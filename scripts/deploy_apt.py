@@ -366,7 +366,7 @@ def certbot_retire(action):
           f"web listeners owned only by {LISTENER_OWNER}", flush=True)
     print(f"{CERTBOT_TIMER}: {describe_unit(survey['timer'])}", flush=True)
     print(f"snap {SNAP_SERVICE}: {describe_snap(survey['snap'])}", flush=True)
-    print(f"{SNAP_TIMER} (report only): {describe_unit(survey['snap_timer'])}", flush=True)
+    print(f"{SNAP_TIMER}: {describe_unit(survey['snap_timer'])}", flush=True)
     print(f"deb certbot package: {installed}", flush=True)
     cron = survey["cron"]
     print(f"{CRON_CERTBOT}: "
@@ -388,10 +388,12 @@ def certbot_retire(action):
     if previous and previous.get("restored_at"):
         previous = None
     units = {} if previous is None else {item["unit"]: item for item in previous["units"]}
+    # The snap timer's before state is what restore replays. It is kept from the earlier record only when that
+    # record already held a snap unit; a snap unit that enters the record now takes the state read now.
+    had_snap = SNAP_SERVICE in units
     for item in survey["actions"]:
         units.setdefault(item["unit"], {"unit": item["unit"], "before": item["before"]})
-    # The snap timer's before state is what restore replays; a record without it cannot restore the snap unit.
-    snap_timer_before = survey["snap_timer"] if previous is None else previous.get("snap_timer")
+    snap_timer_before = previous.get("snap_timer") if had_snap else survey["snap_timer"]
     record = {"schema": 1, "recorded_at": utc_now(),
               "cron": "present, every certbot task line guarded, left unchanged" if cron["present"] else "absent",
               "units": list(units.values()), "snap_timer": snap_timer_before}
@@ -419,8 +421,15 @@ def restore_certbot():
         print("CERTBOT_RESTORE rc=0 state=already-restored", flush=True)
         return 0
     snap_units = [item for item in record["units"] if item["unit"] == SNAP_SERVICE]
-    if snap_units and not isinstance(record.get("snap_timer"), dict):
+    if snap_units and not (isinstance(record.get("snap_timer"), dict) and "present" in record["snap_timer"]):
         raise DeploymentError("certbot-retire state has no recorded snap timer state; restore refused")
+    for item in snap_units:
+        recorded_timer = record["snap_timer"]
+        if item["before"].get("startup") == "enabled" and not (
+                recorded_timer.get("enabled") == "enabled" and recorded_timer.get("active") == "active"):
+            raise DeploymentError(
+                f"snap {SNAP_SERVICE} was enabled but {SNAP_TIMER} was {describe_unit(recorded_timer)} when recorded; "
+                "restore refused before any change")
     for item in record["units"]:
         before = item["before"]
         if item["unit"] == CERTBOT_TIMER:
@@ -541,13 +550,14 @@ def journald_limit(action):
               f"current_usage={format_size(usage)} would=write {survey['drop_in']} and restart systemd-journald",
               flush=True)
         if usage > cap:
-            print(f"JOURNALD_LIMIT WARNING: restarting journald with max_use={survey['max_use']} would trim archived "
-                  "journal logs (a vacuum); --apply refuses this host until the owner decides (E1)", flush=True)
+            print(f"JOURNALD_LIMIT WARNING: max_use={survey['max_use']} is below the current use; after a restart "
+                  "journald deletes its oldest archived logs. --apply refuses this host until the owner decides",
+                  flush=True)
         return 3
     if usage > cap:
         raise DeploymentError(
-            f"journal usage {format_size(usage)} exceeds the new cap {survey['max_use']}; restarting journald would "
-            "trim archived journal logs. Refused with no changes; trimming needs a separate owner decision (E1)")
+            f"journal usage {format_size(usage)} exceeds the new cap {survey['max_use']}; after a restart journald "
+            "deletes its oldest archived logs. Refused with no changes; this needs a separate owner decision")
     install_systemd_file(survey["drop_in"], survey["text"])
     run(SYSTEMCTL, "restart", "systemd-journald")
     print(f"JOURNALD_LIMIT rc=0 state=applied max_use={survey['max_use']}", flush=True)
