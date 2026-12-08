@@ -820,8 +820,14 @@ async fn a_failed_cache_write_is_recorded_and_service_continues() {
         fields.get("cert_not_after").map(String::as_str) == Some("unknown")
     })
     .await;
-    assert_eq!(f["cert_not_after"], "unknown", "the old window is still reported");
-    assert_eq!(f["cert_renew_at"], "unknown", "the old renewal date is still reported");
+    assert_eq!(
+        f["cert_not_after"], "unknown",
+        "the old window is still reported"
+    );
+    assert_eq!(
+        f["cert_renew_at"], "unknown",
+        "the old renewal date is still reported"
+    );
 }
 
 /// `/healthz` over HTTP, without Pebble: the existing fields are unchanged, and the certificate
