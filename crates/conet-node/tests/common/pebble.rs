@@ -81,9 +81,23 @@ pub async fn start(dir: &Path, pebble: &Path, chall: &Path) -> Pebble {
     start_on(dir, pebble, chall, free_port(), free_port()).await
 }
 
-/// Pebble on the ACME port `acme`, validating TLS-ALPN-01 against `tls_port` (its `tlsPort`).
-/// `write_pki` must have run for `dir`. Waits until the directory answers, or gives up after 10 s.
+/// Pebble on the ACME port `acme`, validating TLS-ALPN-01 against `tls_port` (its `tlsPort`), with
+/// authorization reuse off. `write_pki` must have run for `dir`. Waits until the directory answers,
+/// or gives up after 10 s.
 pub async fn start_on(dir: &Path, pebble: &Path, chall: &Path, acme: u16, tls_port: u16) -> Pebble {
+    start_on_with_authz_reuse(dir, pebble, chall, acme, tls_port, 0).await
+}
+
+/// As `start_on`, with Pebble's `PEBBLE_AUTHZREUSE` set to `reuse` (percent, 0 to 100): the share
+/// of new orders for which Pebble reuses a valid authorization.
+pub async fn start_on_with_authz_reuse(
+    dir: &Path,
+    pebble: &Path,
+    chall: &Path,
+    acme: u16,
+    tls_port: u16,
+    reuse: u8,
+) -> Pebble {
     let (mgmt, dns, chall_mgmt) = (free_port(), free_port(), free_port());
     let cfg = serde_json::json!({"pebble": {
         "listenAddress": format!("127.0.0.1:{acme}"),
@@ -126,6 +140,9 @@ pub async fn start_on(dir: &Path, pebble: &Path, chall: &Path, acme: u16, tls_po
         .args(["-dnsserver", &format!("127.0.0.1:{dns}")])
         .env("PEBBLE_VA_NOSLEEP", "1")
         .env("PEBBLE_WFE_NONCEREJECT", "0")
+        // Pebble reuses a valid authorization for a new order by default. A reused authorization
+        // sends no TXT record, so TXT-count assertions would wait for a challenge that never comes.
+        .env("PEBBLE_AUTHZREUSE", reuse.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
