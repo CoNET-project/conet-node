@@ -393,8 +393,9 @@ impl DiskStore {
         *self.read_fault.lock().expect("read fault") = Some((key.to_uppercase(), skip, fail));
     }
 
+    /// Test builds only: the injected read error that `fail_reads_for` has scheduled for `_key`, if one is due.
+    #[cfg(feature = "test-fault")]
     fn injected_read_fault(&self, _key: &str) -> Result<(), redb::Error> {
-        #[cfg(feature = "test-fault")]
         if let Some((k, skip, fail)) = self.read_fault.lock().expect("read fault").as_mut() {
             if k == _key && *skip > 0 {
                 *skip -= 1;
@@ -405,6 +406,12 @@ impl DiskStore {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Release builds inject nothing: every read is allowed.
+    #[cfg(not(feature = "test-fault"))]
+    fn injected_read_fault(&self, _key: &str) -> Result<(), redb::Error> {
         Ok(())
     }
 
