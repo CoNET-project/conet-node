@@ -272,9 +272,10 @@ For standalone fixture builds, enable that feature explicitly. Build binaries fo
 including when supplying binaries to `scripts/build_deb.py --bin-dir`. The packager verifies
 the staged ELF bytes and refuses either local identity input.
 
-The shipped signer refuses the first-start test overrides `--passwd-file`, `--proc-dir`,
-`--systemd-creds`, `--systemd-run`, `--ts-home-base`, `--ts-root-home`, and `--ts-unit-dirs`
-with exit status 1. After installing, check the unit sources and confirm their arguments contain
+The shipped signer refuses any option it does not read, with exit status 1. The first-start test
+overrides `--passwd-file`, `--proc-dir`, `--systemd-creds`, `--systemd-run`, `--ts-home-base`,
+`--ts-root-home`, and `--ts-unit-dirs` are compiled out of release builds, so they are refused as
+unknown options. After installing, check the unit sources and confirm their arguments contain
 none of the test inputs:
 
 ```sh

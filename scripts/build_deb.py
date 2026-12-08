@@ -37,7 +37,17 @@ HOMEPAGE = "https://conet.network/"
 DEPENDS = "libc6 (>= 2.43-2ubuntu2.3), libgcc-s1 (>= 16-20260322-1ubuntu1), systemd (>= 255)"
 MAX_GLIBC = (2, 43)
 BINARIES = ("conet-node", "conet-signer")
-TEST_INPUT_MARKERS = (b"--insecure-dev-keys", b"--insecure-kek-file")
+TEST_INPUT_MARKERS = (
+    b"--insecure-dev-keys",
+    b"--insecure-kek-file",
+    b"--passwd-file",
+    b"--proc-dir",
+    b"--systemd-creds",
+    b"--systemd-run",
+    b"--ts-home-base",
+    b"--ts-root-home",
+    b"--ts-unit-dirs",
+)
 PREVIOUS = "0.0.1+git20261126.ca64f794-1"
 
 

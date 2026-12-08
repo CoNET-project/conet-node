@@ -38,6 +38,7 @@ fn arg_in(args: &[String], name: &str) -> Option<String> {
     (!v.starts_with("--")).then(|| v.clone())
 }
 /// The value flags this binary reads through `arg()`. `--allow-bind` is a switch (`flag()`).
+/// A release build reads the unconditional entries only; the test-fault entries are compiled out.
 const VALUE_FLAGS: &[&str] = &[
     "--allow-uid",
     "--anchor-node-id",
@@ -49,28 +50,40 @@ const VALUE_FLAGS: &[&str] = &[
     "--insecure-kek-file",
     "--kek-credential",
     "--keystore",
+    #[cfg(feature = "test-fault")]
     "--passwd-file",
     "--pgp-key",
+    #[cfg(feature = "test-fault")]
     "--proc-dir",
     "--quota-config",
     "--quota-state",
     "--setup",
     "--socket",
+    #[cfg(feature = "test-fault")]
     "--systemd-creds",
+    #[cfg(feature = "test-fault")]
     "--systemd-run",
     "--topup-config",
     "--topup-state",
+    #[cfg(feature = "test-fault")]
     "--ts-home-base",
+    #[cfg(feature = "test-fault")]
     "--ts-root-home",
+    #[cfg(feature = "test-fault")]
     "--ts-unit-dirs",
     "--verifying-contract",
 ];
 
+/// The switches (flags that take no value) this binary reads through `flag()`.
+#[cfg_attr(feature = "test-fault", allow(dead_code))]
+const SWITCHES: &[&str] = &["--allow-bind"];
+
 /// Flags that exist only so tests can point `first-start` at a scratch host (a fake passwd file, a
-/// stand-in `systemd-run`, a fake `/proc`, ...). A release build refuses them: the program that
-/// runs as root must not be steerable away from the real system files. They are honored only in
-/// builds with the `test-fault` feature, which this package enables for its own tests through a
-/// dev-dependency. The package build does not enable it.
+/// stand-in `systemd-run`, a fake `/proc`, ...). A release build does not contain them and refuses
+/// them like any other unknown option: the program that runs as root must not be steerable away
+/// from the real system files. They exist only in builds with the `test-fault` feature, which this
+/// package enables for its own tests through a dev-dependency.
+#[cfg(feature = "test-fault")]
 #[cfg_attr(feature = "test-fault", allow(dead_code))]
 const TEST_HOOK_FLAGS: [&str; 7] = [
     "--passwd-file",
@@ -83,6 +96,7 @@ const TEST_HOOK_FLAGS: [&str; 7] = [
 ];
 
 /// The first test-hook flag present in `args`, by name.
+#[cfg(feature = "test-fault")]
 #[cfg_attr(feature = "test-fault", allow(dead_code))]
 fn test_hook_flag(args: &[String]) -> Option<&'static str> {
     TEST_HOOK_FLAGS
@@ -102,6 +116,16 @@ fn valueless_flag(args: &[String]) -> Option<&'static str> {
         args.iter()
             .enumerate()
             .any(|(i, a)| a == f && !has_value(args.get(i + 1)))
+    })
+}
+
+/// True when `args` (after the program name) holds a `--` option that is in neither table. Values
+/// never start with `--` (`arg()` refuses them), so a `--` token is always an option. Only the fact
+/// is reported: the caller prints a fixed message, never the token, which could carry a secret.
+#[cfg_attr(feature = "test-fault", allow(dead_code))]
+fn has_unknown_option(args: &[String], value_flags: &[&str], switches: &[&str]) -> bool {
+    args.iter().skip(1).any(|a| {
+        a.starts_with("--") && !value_flags.contains(&a.as_str()) && !switches.contains(&a.as_str())
     })
 }
 
@@ -156,9 +180,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(flag) = valueless_flag(&argv) {
         return Err(format!("{flag} is given without a value; refusing to start").into());
     }
+    // A release build reads only its own options. Any other `--` option stops the start: a stray
+    // test flag must never be ignored, because first-start would then run against the real system.
+    // The message names neither the option nor its value.
     #[cfg(not(feature = "test-fault"))]
-    if let Some(flag) = test_hook_flag(&argv) {
-        return Err(format!("{flag} is a test-only flag; this build refuses it").into());
+    if has_unknown_option(&argv, VALUE_FLAGS, SWITCHES) {
+        return Err("unknown option; this build refuses options it does not read".into());
     }
     // The KEK is read only by the commands that open or seal a keystore (not by `first-start`,
     // which runs as root before the KEK credential may even exist).
@@ -186,10 +213,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     match std::env::args().nth(1).as_deref() {
         Some("first-start") => {
-            let home_base = PathBuf::from(arg("--ts-home-base").unwrap_or_else(|| "/home".into()));
-            let root_home = PathBuf::from(arg("--ts-root-home").unwrap_or_else(|| "/root".into()));
-            let passwd =
-                PathBuf::from(arg("--passwd-file").unwrap_or_else(|| "/etc/passwd".into()));
+            // The stand-in system paths exist only in test-fault builds. A release build always uses
+            // the real system paths; its unit never passes these options (see `has_unknown_option`).
+            #[cfg(feature = "test-fault")]
+            let (home_base, root_home, passwd, systemd_run, systemd_creds, unit_dirs, proc_dir) = (
+                PathBuf::from(arg("--ts-home-base").unwrap_or_else(|| "/home".into())),
+                PathBuf::from(arg("--ts-root-home").unwrap_or_else(|| "/root".into())),
+                PathBuf::from(arg("--passwd-file").unwrap_or_else(|| "/etc/passwd".into())),
+                arg("--systemd-run").unwrap_or_else(|| "systemd-run".into()),
+                arg("--systemd-creds").unwrap_or_else(|| "systemd-creds".into()),
+                arg("--ts-unit-dirs")
+                    .unwrap_or_else(|| {
+                        "/etc/systemd/system:/usr/lib/systemd/system:/lib/systemd/system".into()
+                    })
+                    .split(':')
+                    .map(PathBuf::from)
+                    .collect::<Vec<PathBuf>>(),
+                PathBuf::from(arg("--proc-dir").unwrap_or_else(|| "/proc".into())),
+            );
+            #[cfg(not(feature = "test-fault"))]
+            let (home_base, root_home, passwd, systemd_run, systemd_creds, unit_dirs, proc_dir) = (
+                PathBuf::from("/home"),
+                PathBuf::from("/root"),
+                PathBuf::from("/etc/passwd"),
+                "systemd-run".to_string(),
+                "systemd-creds".to_string(),
+                "/etc/systemd/system:/usr/lib/systemd/system:/lib/systemd/system"
+                    .split(':')
+                    .map(PathBuf::from)
+                    .collect::<Vec<PathBuf>>(),
+                PathBuf::from("/proc"),
+            );
             let init_cfg = PathBuf::from(
                 arg("--init-config").unwrap_or_else(|| init_config::DEFAULT_PATH.into()),
             );
@@ -201,16 +255,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| "/etc/credstore.encrypted/conet-node-kek".into()),
             );
             let exe = std::env::current_exe()?;
-            let systemd_run = arg("--systemd-run").unwrap_or_else(|| "systemd-run".into());
-            let systemd_creds = arg("--systemd-creds").unwrap_or_else(|| "systemd-creds".into());
-            let unit_dirs: Vec<PathBuf> = arg("--ts-unit-dirs")
-                .unwrap_or_else(|| {
-                    "/etc/systemd/system:/usr/lib/systemd/system:/lib/systemd/system".into()
-                })
-                .split(':')
-                .map(PathBuf::from)
-                .collect();
-            let proc_dir = PathBuf::from(arg("--proc-dir").unwrap_or_else(|| "/proc".into()));
             first_start::stage_a(&first_start::StageA {
                 init_config: &init_cfg,
                 keystore: &keystore_path,
@@ -448,9 +492,11 @@ fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
 #[cfg(test)]
 mod arg_tests {
     use super::{
-        allow_uid_from, arg_in, quota_flags, test_hook_flag, valueless_flag, TEST_HOOK_FLAGS,
+        allow_uid_from, arg_in, has_unknown_option, quota_flags, valueless_flag, SWITCHES,
         VALUE_FLAGS,
     };
+    #[cfg(feature = "test-fault")]
+    use super::{test_hook_flag, TEST_HOOK_FLAGS};
 
     extern "C" {
         fn getuid() -> u32;
@@ -590,9 +636,77 @@ mod arg_tests {
         );
     }
 
+    /// Under test-fault the list holds all 24 value flags; release holds the formal 16 only.
+    #[cfg(feature = "test-fault")]
     #[test]
     fn the_value_list_is_the_one_arg_reads() {
         assert_eq!(VALUE_FLAGS, FLAGS);
+    }
+
+    /// The formal release options: sixteen value flags (plus the switch `--allow-bind`).
+    const FORMAL_VALUE_FLAGS: [&str; 16] = [
+        "--allow-uid",
+        "--anchor-node-id",
+        "--create",
+        "--expect-key-id",
+        "--expect-wallet",
+        "--init-config",
+        "--kek-credential",
+        "--keystore",
+        "--pgp-key",
+        "--quota-config",
+        "--quota-state",
+        "--setup",
+        "--socket",
+        "--topup-config",
+        "--topup-state",
+        "--verifying-contract",
+    ];
+
+    /// Names that exist only in test-fault builds: the seven hooks and `--insecure-kek-file`.
+    const TEST_ONLY_FLAGS: [&str; 8] = [
+        "--insecure-kek-file",
+        "--passwd-file",
+        "--proc-dir",
+        "--systemd-creds",
+        "--systemd-run",
+        "--ts-home-base",
+        "--ts-root-home",
+        "--ts-unit-dirs",
+    ];
+
+    #[test]
+    fn release_value_flags_are_exactly_the_formal_table() {
+        // With test-fault off, VALUE_FLAGS is the formal table, so the filter removes nothing.
+        let release: Vec<&str> = VALUE_FLAGS
+            .iter()
+            .copied()
+            .filter(|f| !TEST_ONLY_FLAGS.contains(f))
+            .collect();
+        assert_eq!(release, FORMAL_VALUE_FLAGS);
+        assert_eq!(SWITCHES, &["--allow-bind"][..]);
+    }
+
+    #[test]
+    fn release_refuses_any_option_outside_the_formal_table() {
+        let refused =
+            |args: &[&str]| has_unknown_option(&argv(args), &FORMAL_VALUE_FLAGS, SWITCHES);
+        assert!(!refused(&[
+            "bin",
+            "serve",
+            "--allow-uid",
+            "1",
+            "--socket",
+            "/s",
+            "--allow-bind"
+        ]));
+        // A single-dash value is a value, not an option.
+        assert!(!refused(&["bin", "serve", "--allow-uid", "-1"]));
+        for hook in TEST_ONLY_FLAGS {
+            assert!(refused(&["bin", "first-start", hook, "x"]), "{hook} accepted");
+        }
+        assert!(refused(&["bin", "serve", "--password=secret"]));
+        assert!(refused(&["bin", "--help"]));
     }
 
     #[test]
@@ -688,6 +802,7 @@ mod arg_tests {
         assert!(!got.unwrap().contains(secret));
     }
 
+    #[cfg(feature = "test-fault")]
     #[test]
     fn every_test_hook_flag_is_a_known_value_flag_and_is_found_by_name() {
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

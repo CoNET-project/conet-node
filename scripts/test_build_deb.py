@@ -57,7 +57,17 @@ class Binary(unittest.TestCase):
 
     def test_release_elf_must_exclude_local_identity_inputs(self):
         with tempfile.TemporaryDirectory() as t:
-            for flag in (b"--insecure-dev-keys", b"--insecure-kek-file"):
+            for flag in (
+                b"--insecure-dev-keys",
+                b"--insecure-kek-file",
+                b"--passwd-file",
+                b"--proc-dir",
+                b"--systemd-creds",
+                b"--systemd-run",
+                b"--ts-home-base",
+                b"--ts-root-home",
+                b"--ts-unit-dirs",
+            ):
                 with self.subTest(flag=flag):
                     binary = Path(t, "binary")
                     binary.write_bytes(fake_elf() + flag)
