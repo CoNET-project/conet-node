@@ -390,6 +390,152 @@ async fn a_failed_cache_write_serves_from_memory_and_does_not_issue_again() {
     assert!(line.contains("cert_failures=0 "), "{line}");
 }
 
+/// Polls `ready` every 50 ms until it holds; panics with `what` after `secs`.
+async fn wait_until(secs: u64, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} within {secs} s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One issuance per renewal window, and none while a cache write fails. Renewal is due 2 s after
+/// the loop starts; each later window opens at the `not_after` of the certificate issued before
+/// it, minus the same `renew_before`. One issuance is one signed set and one signed delete, so
+/// `accepted` goes up by 2 per issuance.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_issuance_per_renewal_window_and_none_while_the_cache_write_fails() {
+    let Some((pebble, chall)) = bins() else {
+        eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
+        return;
+    };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path(), &pebble, &chall).await;
+    let node = Arc::new(wallet("nodeA"));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let url = mock_daemon(p.chall_mgmt.clone(), node.address(), accepted.clone()).await;
+    let daemon = || DnsDaemon::new(&url, KEY_ID, &node.address(), node.clone());
+    let mut o = opts(&p, dir.path().join("cache"), &url);
+
+    // Issuance 1: no cache, so it is issued under the default 30-day window and cached.
+    let task = tokio::spawn(acme_dns::run_with_status(
+        o.clone(),
+        daemon(),
+        Arc::new(CertSlot::default()),
+        Arc::new(CertStatus::default()),
+    ));
+    wait_until(60, "the first certificate is cached", || {
+        load_cached(&o).is_some()
+    })
+    .await;
+    task.abort();
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        2,
+        "issuance 1: one set, one delete"
+    );
+    let c1 = load_cached(&o).unwrap().not_after;
+
+    // Short windows: wait 8 s, then renewal is due 2 s from now.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    o.renew_before = Duration::from_secs((c1 - unix_now() - 2) as u64);
+    // Each renewal here gets a new ACME account. With the old one the CA may reuse its valid
+    // authorization: then no TXT record is set and the order waits for a challenge that never comes.
+    std::fs::remove_file(o.cache.join("dns01-account.json")).unwrap();
+    let slot = Arc::new(CertSlot::default());
+    let status = Arc::new(CertStatus::default());
+    let task = tokio::spawn(acme_dns::run_with_status(
+        o.clone(),
+        daemon(),
+        slot.clone(),
+        status.clone(),
+    ));
+
+    // Window 1: exactly one issuance, and the renewed certificate is cached.
+    let renew_1 = c1 - o.renew_before.as_secs() as i64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while accepted.load(Ordering::SeqCst) < 4 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "renewal 1 is issued within 30 s: accepted {}, renewal point {renew_1}, now {}, status {}",
+            accepted.load(Ordering::SeqCst),
+            unix_now(),
+            status.render(unix_now())
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_until(
+        30,
+        "renewal 1 is cached",
+        || matches!(load_cached(&o), Some(c) if c.not_after != c1),
+    )
+    .await;
+    let c2 = load_cached(&o).unwrap().not_after;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        4,
+        "window 1: exactly one issuance"
+    );
+    assert!(
+        c2 - c1 >= 6,
+        "the window is too short to observe: {} s",
+        c2 - c1
+    );
+
+    // Window 2 is the next one. Its cache write fails: the key file becomes a directory.
+    std::fs::remove_file(o.cache.join("dns01-account.json")).unwrap();
+    let blocker = o.cache.join("dns01-key.pem");
+    std::fs::remove_file(&blocker).unwrap();
+    std::fs::create_dir_all(&blocker).unwrap();
+    let renew_2 = c2 - o.renew_before.as_secs() as i64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while accepted.load(Ordering::SeqCst) < 6 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "renewal 2 is issued within 30 s: accepted {}, c1 {c1}, c2 {c2}, renew_before {}, renewal point {renew_2}, cached not_after {:?}, now {}, status {}",
+            accepted.load(Ordering::SeqCst),
+            o.renew_before.as_secs(),
+            load_cached(&o).map(|c| c.not_after),
+            unix_now(),
+            status.render(unix_now())
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        6,
+        "window 2: exactly one issuance"
+    );
+    wait_until(10, "the failed cache write is recorded", || {
+        status.cache_error()
+    })
+    .await;
+
+    // (b) The write keeps failing (the blocker stays). For 4 s after the failure no certificate is
+    // issued; the next window is about `c2 - c1` (8 s or more) away.
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < until {
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            6,
+            "no certificate is issued while the cache write fails"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.abort();
+    assert!(status.cache_error(), "the cache write is still failing");
+    assert!(
+        slot.get().is_some(),
+        "the certificate is served from memory"
+    );
+    let line = status.render(unix_now());
+    assert!(line.contains("cert_failures=0 "), "{line}");
+}
+
 /// Request format checks; no Pebble needed.
 #[tokio::test]
 async fn signed_requests_verify_and_tampering_fails() {
