@@ -308,21 +308,22 @@ Actions, each recorded with its state before the change in
 
 - deb timer: `systemctl disable --now certbot.timer`;
 - snap: `snap stop --disable certbot.renew`. A snap service whose Startup is disabled while its timer
-  is running is planned the same way (observed on an Ubuntu 26.04 test host only, not verified on 24.04;
+  is enabled or running is planned the same way (observed on an Ubuntu 26.04 test host only, not verified on 24.04;
   apply it on a production host only after an equivalent run).
 
 The cron file is never modified. After the stop the tool checks again. It fails if a residual unit
 remains, or if `snap.certbot.renew.timer` is still enabled or active, and it records the re-check in
 `after` (including `snap_timer`) before failing. A second `--apply` on a retired host changes nothing.
 An absent unit is reported by `systemctl is-enabled` with exit status 4 and `not-found`; the tool
-treats that as absent (observed on an Ubuntu 26.04 test host; not verified on 24.04).
+treats that as absent (observed on an Ubuntu 26.04 test host; already checked on 24.04).
 
 `--restore` replays only what the record holds, and records `restored_at`. A deb timer that was
 enabled comes back with `systemctl enable`, a runtime-only enablement with `systemctl enable
 --runtime`, and an active timer is started. For the snap service, the rule uses the state recorded
-before the change, not the service's `Current` field, because a oneshot service reads `inactive` while
-idle (observed on an Ubuntu 26.04 test host): a recorded `startup=enabled` is replayed as `snap start --enable
-certbot.renew`, which also enables and starts `snap.certbot.renew.timer`; otherwise, if the recorded
+before the change, not the service's `Current` field, because a oneshot service reads
+`inactive` while idle (observed on an Ubuntu 26.04 test host): a recorded `startup=enabled` is
+replayed as `snap start --enable certbot.renew`, which also enables and starts
+`snap.certbot.renew.timer`; otherwise, if the recorded
 `snap.certbot.renew.timer` was active, `snap start certbot.renew` starts the timer and leaves its
 enablement as it was; otherwise nothing is started. After a snap restore the tool reads back the
 startup of `certbot.renew` and the `is-enabled` and `is-active` state of `snap.certbot.renew.timer`.

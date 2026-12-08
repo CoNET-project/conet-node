@@ -240,7 +240,8 @@ LISTENERS_OK = (
 )
 LISTENERS_APACHE_ON_80 = LISTENERS_OK + 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("apache2",pid=700,fd=6))\n'
 ENABLED_TIMER = {"enabled": "enabled", "active": "active"}
-SNAP_ENABLED = {"startup": "enabled", "current": "inactive"}  # a oneshot service reads inactive while idle (observed on an Ubuntu 26.04 test host)
+# a oneshot service reads inactive while idle (observed on an Ubuntu 26.04 test host)
+SNAP_ENABLED = {"startup": "enabled", "current": "inactive"}
 MUTATING_VERBS = ("disable", "enable", "start", "stop", "restart", "daemon-reload", "reboot")
 
 
@@ -653,6 +654,21 @@ class CertbotRetire(unittest.TestCase):
     def test_restore_refuses_before_any_command_when_the_recorded_timer_was_not_enabled_and_active(self):
         host = self.host(snap=SNAP_ENABLED, snap_timer={"enabled": "disabled", "active": "inactive"})
         deploy.certbot_retire("apply")
+        changes_after_apply = host.changes
+        commands_before = len(host.commands)
+        with self.assertRaisesRegex(deploy.DeploymentError, "restore refused before any change"):
+            deploy.certbot_retire("restore")
+        self.assertEqual(len(host.commands), commands_before)
+        self.assertEqual(host.changes, changes_after_apply)
+        self.assertNotIn("restored_at", json.loads(self.state.read_text()))
+
+    def test_mixed_record_restore_refuses_before_any_command_when_the_recorded_snap_timer_was_not_enabled_and_active(self):
+        host = self.host(timer=ENABLED_TIMER, snap=SNAP_ENABLED, snap_timer={"enabled": "disabled", "active": "inactive"})
+        self.assertEqual(deploy.certbot_retire("apply"), 0)
+        self.assertCountEqual(host.changes, [
+            (deploy.SYSTEMCTL, "disable", "--now", deploy.CERTBOT_TIMER),
+            (deploy.SNAP, "stop", "--disable", deploy.SNAP_SERVICE),
+        ])
         changes_after_apply = host.changes
         commands_before = len(host.commands)
         with self.assertRaisesRegex(deploy.DeploymentError, "restore refused before any change"):
