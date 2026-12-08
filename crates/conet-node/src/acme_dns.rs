@@ -344,9 +344,16 @@ impl std::fmt::Display for IssueError {
     }
 }
 
+/// One issued certificate, not yet written to the cache. The PEM is what the cache stores.
+struct Fresh {
+    issued: Issued,
+    cert_pem: String,
+    key_pem: String,
+}
+
 /// One issuance: order, TXT through the daemon, validation, CSR from a key made here.
-/// TXT records are removed afterwards whether or not the order succeeded.
-pub async fn issue(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Issued, IssueError> {
+/// TXT records are removed afterwards whether or not the order succeeded. Nothing is written.
+async fn issue_fresh(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Fresh, IssueError> {
     std::fs::create_dir_all(&opts.cache).map_err(|e| e.to_string())?;
     let acct = account(opts).await?;
     let ids = [Identifier::Dns(opts.domain.clone())];
@@ -399,10 +406,27 @@ pub async fn issue(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Issued, Issue
     }
     let (cert_pem, key_pem) = result?;
     let issued = load_pem(cert_pem.as_bytes(), key_pem.as_bytes())?;
+    Ok(Fresh {
+        issued,
+        cert_pem,
+        key_pem,
+    })
+}
+
+/// Writes the key, then the certificate, to the cache.
+fn store(opts: &Dns01Opts, fresh: &Fresh) -> std::io::Result<()> {
     let (c, k) = cert_paths(&opts.cache);
-    write_private(&k, key_pem.as_bytes()).map_err(|e| IssueError::Cache(e.to_string()))?;
-    write_private(&c, cert_pem.as_bytes()).map_err(|e| IssueError::Cache(e.to_string()))?;
-    Ok(issued)
+    write_private(&k, fresh.key_pem.as_bytes())?;
+    write_private(&c, fresh.cert_pem.as_bytes())
+}
+
+/// Issuance and cache write in one call, for tests. A failed write is `IssueError::Cache`, and the
+/// certificate is then dropped with the error. The service uses `run_with_status`, which keeps
+/// the certificate in memory instead.
+pub async fn issue(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Issued, IssueError> {
+    let fresh = issue_fresh(opts, daemon).await?;
+    store(opts, &fresh).map_err(|e| IssueError::Cache(e.to_string()))?;
+    Ok(fresh.issued)
 }
 
 /// Keep `slot` filled: serve the cached certificate, issue when missing, renew before expiry,
@@ -429,51 +453,63 @@ pub async fn run_with_status(
         None => 0,
     };
     let mut backoff = Duration::from_secs(60);
+    // Issued and served from memory, not yet in the cache. Only the renewal point issues again: a
+    // failed cache write is retried on the back-off, as the ALPN path keeps the certificate it
+    // could not store (rustls-acme `process_cert`, which does not issue again either).
+    let mut unsaved: Option<Fresh> = None;
     loop {
         let renew_at = not_after - renew_before;
         let wait = renew_at - now_secs();
-        if wait > 0 {
-            tokio::time::sleep(Duration::from_secs(wait.min(12 * 3600) as u64)).await;
-            continue;
-        }
-        match issue(&opts, &daemon).await {
-            Ok(c) => {
-                info!(domain = %opts.domain, not_after = c.not_after, "acme dns-01: certificate issued");
-                not_after = c.not_after;
-                // Reached only after both cache files were written.
-                status.cache_write_succeeded();
-                status.renewed(now_secs());
-                status.set_window(c.not_after, c.not_after - renew_before);
-                slot.set(c.key);
-                backoff = Duration::from_secs(60);
-            }
-            Err(e) => {
-                // The error text is not logged: it can carry URLs. Only the closed classes are.
-                let cache = matches!(e, IssueError::Cache(_));
-                if cache {
-                    status.cache_write_failed();
+        if wait <= 0 {
+            match issue_fresh(&opts, &daemon).await {
+                Ok(fresh) => {
+                    info!(domain = %opts.domain, not_after = fresh.issued.not_after, "acme dns-01: certificate issued");
+                    not_after = fresh.issued.not_after;
+                    status.renewed(now_secs());
+                    status.set_window(not_after, not_after - renew_before);
+                    slot.set(fresh.issued.key.clone());
+                    unsaved = Some(fresh);
+                    backoff = Duration::from_secs(60);
                 }
-                let n = status.failed(FailureClass::AcmeError);
-                if cache {
-                    warn!(
-                        class = "cache_store",
-                        consecutive_failures = n,
-                        retry_in = backoff.as_secs(),
-                        cache_dir = %opts.cache.display(),
-                        "acme dns-01: certificate cache write failed; the certificate is not kept"
-                    );
-                } else {
+                Err(_) => {
+                    // The error text is not logged: it can carry URLs. The class is the closed set.
+                    let n = status.failed(FailureClass::AcmeError);
                     warn!(
                         class = FailureClass::AcmeError.as_str(),
                         consecutive_failures = n,
                         retry_in = backoff.as_secs(),
                         "acme dns-01: order failed"
                     );
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(6 * 3600));
                 }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(6 * 3600));
             }
+            continue;
         }
+        if let Some(fresh) = unsaved.take() {
+            match store(&opts, &fresh) {
+                Ok(()) => {
+                    status.cache_write_succeeded();
+                    info!(domain = %opts.domain, "acme dns-01: certificate cached");
+                    backoff = Duration::from_secs(60);
+                }
+                Err(_) => {
+                    // The certificate stays in memory. The error text is not logged.
+                    status.cache_write_failed();
+                    warn!(
+                        class = "cache_store",
+                        retry_in = backoff.as_secs(),
+                        cache_dir = %opts.cache.display(),
+                        "acme dns-01: certificate cache write failed; the certificate is served from memory"
+                    );
+                    unsaved = Some(fresh);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(6 * 3600));
+                }
+            }
+            continue;
+        }
+        tokio::time::sleep(Duration::from_secs(wait.min(12 * 3600) as u64)).await;
     }
 }
 

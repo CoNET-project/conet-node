@@ -139,6 +139,11 @@ fn failures(status: &CertStatus) -> u32 {
 
 /// Handshake against the served certificate, trusting Pebble's issuing root, by node name.
 async fn handshake(slot: Arc<CertSlot>, root_pem: &[u8]) {
+    served_leaf(slot, root_pem).await;
+}
+
+/// The handshake of `handshake`, returning the leaf certificate the node presented.
+async fn served_leaf(slot: Arc<CertSlot>, root_pem: &[u8]) -> Vec<u8> {
     use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(root_pem) {
@@ -152,11 +157,19 @@ async fn handshake(slot: Arc<CertSlot>, root_pem: &[u8]) {
     let server = tokio::spawn(async move { acceptor.accept(b).await.map(|_| ()) });
     let name = ServerName::try_from(conet_node::tls::node_domain(KEY_ID)).unwrap();
     // Keep the client side open until the server finishes (it writes session tickets).
-    let _client = tokio_rustls::TlsConnector::from(Arc::new(ccfg))
+    let client = tokio_rustls::TlsConnector::from(Arc::new(ccfg))
         .connect(name, a)
         .await
         .expect("client trusts the DNS-01 certificate for the node name");
+    let leaf = client
+        .get_ref()
+        .1
+        .peer_certificates()
+        .expect("the server presented a certificate")[0]
+        .as_ref()
+        .to_vec();
     server.await.unwrap().unwrap();
+    leaf
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -292,10 +305,11 @@ async fn daemon_refuses_another_wallet_and_issuance_fails() {
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 
-/// A certificate that cannot be written to the cache is reported as `cache_error`, and the flag
-/// clears on the next successful write. Nothing is served from a failed issuance.
+/// A certificate whose cache write fails is still served from memory: `cache_error` is set, a
+/// handshake gets that very certificate, and the write is retried on the back-off without a new
+/// issuance. The retry succeeds here, so the observation window spans the first back-off (60 s).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_cache_write_sets_cache_error_until_the_next_write() {
+async fn a_failed_cache_write_serves_from_memory_and_does_not_issue_again() {
     let Some((pebble, chall)) = bins() else {
         eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
         return;
@@ -326,6 +340,7 @@ async fn a_failed_cache_write_sets_cache_error_until_the_next_write() {
         slot.clone(),
         status.clone(),
     ));
+    // (2) The failed first write sets `cache_error`.
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while !status.cache_error() {
         assert!(
@@ -334,19 +349,43 @@ async fn a_failed_cache_write_sets_cache_error_until_the_next_write() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(slot.get().is_none(), "a failed issuance serves nothing");
-    // Clear the blocker: the next attempt, after the 60 s back-off, writes the cache.
+    // (1) The certificate is served from memory, and a handshake gets exactly that certificate.
+    let in_memory = slot
+        .get()
+        .expect("the issued certificate is served although its cache write failed");
+    let root = client(&p.ca_pem)
+        .get(format!("{}/roots/0", p.management))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let leaf = served_leaf(slot.clone(), &root).await;
+    assert_eq!(
+        leaf.as_slice(),
+        in_memory.cert[0].as_ref(),
+        "the handshake gets the in-memory certificate"
+    );
+    // (3) The observation window runs from here to the first retry, one back-off (60 s) later.
+    let issued_before = accepted.load(Ordering::SeqCst);
+    // Clear the blocker: the retry at the back-off writes the cache, with no new issuance.
     std::fs::remove_dir(&blocker).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(150);
-    while status.cache_error() || slot.get().is_none() {
+    while status.cache_error() {
         assert!(
             std::time::Instant::now() < deadline,
-            "no successful cache write within 150 s"
+            "the cache write was not retried successfully within 150 s"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        issued_before,
+        "no certificate was issued again while the write was retried"
+    );
     task.abort();
-    assert!(load_cached(&o).is_some(), "the cache holds the certificate");
+    assert!(load_cached(&o).is_some(), "the retry wrote the cache");
     let line = status.render(unix_now());
     assert!(line.contains("cert_failures=0 "), "{line}");
 }
