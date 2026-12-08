@@ -48,7 +48,7 @@ conet-node … --webrtc-listen 0.0.0.0:<udp port> --webrtc-public <public ipv4>:
   --webrtc-cert <state dir>/webrtc-cert.json   # created on first start, keep it (fingerprint)
 ```
 
-Browser side (see `si_proto::webrtc` and `tools/webrtc-browser-test/index.html`):
+Browser side (see `si_proto::webrtc` and `tests/webrtc-browser-test/index.html`):
 
 1. Check the statement: signature by the node wallet from the node table, not expired.
 2. `pc.createDataChannel(...)`, `createOffer()`, replace the offer's ICE ufrag and password with
@@ -58,7 +58,7 @@ Browser side (see `si_proto::webrtc` and `tools/webrtc-browser-test/index.html`)
    voice, exit). Send in 16 KB messages; read the response by its length or stream, do not wait
    for the channel to close (SCTP's delayed ack makes the close ~200 ms late).
 
-Local browser test with the golden test keys: `tools/webrtc-browser-test/run.sh [lan ip]`.
+Local browser test with the golden test keys: `tests/webrtc-browser-test/run.sh [lan ip]`.
 
 ## HTTPS certificates
 

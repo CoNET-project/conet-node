@@ -145,7 +145,7 @@ its identity. Nodes that only have `node.env` start with the same flags as befor
 
 ```sh
 journalctl -u conet-node-first-start -b | grep -E 'source:|wallet:|keyId:'   # same public values as before
-systemctl cat conet-node.service conet-signer.service conet-node-first-start.service | grep -c -- '--insecure'   # 0
+systemctl cat conet-node.service conet-signer.service conet-node-first-start.service | grep -oE -- ' --[a-z][a-z-]*' | sort -u   # options the units pass; compare with the packaged /usr/lib units
 ```
 
 ## Identity: keep the node identity a CoNET-SI (TS) node already has
@@ -218,13 +218,13 @@ certificate fields.
 |---|---|---|
 | `cert` | Certificate source in use: `alpn` (in-process TLS-ALPN-01), `dns01`, `static`, or `none` (no HTTPS listener) | `alpn` or `dns01` on an HTTPS node |
 | `cert_not_after` | Expiry of the certificate being served (UTC); `unknown` when not known | A future date |
-| `cert_days_left` | Whole days to expiry, rounded down; negative after expiry; `unknown` when not known | Above 14 |
-| `cert_renew_at` | When renewal starts, two-thirds into the certificate lifetime; `unknown` when not known | A future date |
-| `cert_renew` | `ok` before the renewal point; `due` after it with no failed order yet; `retrying` after one or more failed orders in a row; `none` without a certificate | `ok` |
+| `cert_days_left` | Whole days to expiry, rounded down; negative after expiry; `unknown` when not known | 15 or more (at 14, cert_alert decides) |
+| `cert_renew_at` | When renewal starts; `unknown` when not known. ALPN: two-thirds into the certificate lifetime. DNS-01: expiry minus 30 days (built-in default, no CLI flag). Static: the expiry of the fixed files | A future date |
+| `cert_renew` | `ok` before the renewal point, whatever the failure count. Otherwise `retrying` while one or more orders have failed in a row (this includes no certificate yet); `due` with a certificate and no failed order; `none` without a certificate and with no failed order | `ok` |
 | `cert_failures` | Failed orders in a row in this process; a success resets it to 0 | `0` |
 | `cert_last_ok` | Last successful issuance in this process (UTC); `never` until one happens after a start | A recent time, or `never` after a restart (information only, not an alert) |
 | `cert_last_error` | Closed class of the last failed order: `acme_error`, `bad_order`, `bad_auth`, `too_many_auth_attempts`, `processing_timeout` or `csr_error`; `none` after a success | `none` |
-| `cert_alert` | `expired` when no days are left; `renew_failing` after 3 failed orders in a row, or when renewal is more than one day overdue; `expiring` at 14 days or fewer; otherwise `none` | `none` |
+| `cert_alert` | Checked in this order: `expired` once the expiry time has passed; `renew_failing` after 3 failed orders in a row, or when the renewal point is at least one day past with no successful issuance since; `expiring` at 14 days or fewer; otherwise `none` | `none` |
 | `acme_task` | `running`, or `stopped` when the renewal task has ended | `running` |
 
 Certificate cache write failures are not shown on `/healthz`. A failed write of the certificate
@@ -328,7 +328,7 @@ The cron file is never modified. After the stop the tool checks again. It fails 
 remains, or if `snap.certbot.renew.timer` is still enabled or active, and it records the re-check in
 `after` (including `snap_timer`) before failing. A second `--apply` on a retired host changes nothing.
 An absent unit is reported by `systemctl is-enabled` with exit status 4 and `not-found`; the tool
-treats that as absent (observed on an Ubuntu 26.04 test host; already checked on 24.04).
+treats that as absent (observed on an Ubuntu 26.04 test host; not verified on 24.04).
 
 `--restore` replays only what the record holds, and records `restored_at`. A deb timer that was
 enabled comes back with `systemctl enable`, a runtime-only enablement with `systemctl enable
@@ -384,24 +384,12 @@ This script currently lives in the product repository under `scripts/`. Whether 
 separate script repository is not yet decided. Until then it reaches the host only as a pinned commit
 of the approved checkout (see "Taking over from a CoNET-SI (TS) node" above).
 
-## Test-only inputs in release builds (S7)
+## Checks after installation
 
-The default release builds omit the `conet-node` local key inputs (`--insecure-dev-keys` and its
-companion inputs) and the `conet-signer` explicit local KEK file input (`--insecure-kek-file`).
-The node obtains its identity through the signer's Unix socket. The signer loads the KEK through
-systemd credentials. Each package enables its existing `test-fault` feature for its own test suite.
-For standalone fixture builds, enable that feature explicitly. Build binaries for APT without it,
-including when supplying binaries to `scripts/build_deb.py --bin-dir`. The packager verifies
-the staged ELF bytes and refuses either local identity input.
-
-The shipped signer refuses any option it does not read, with exit status 1. The first-start test
-overrides `--passwd-file`, `--proc-dir`, `--systemd-creds`, `--systemd-run`, `--ts-home-base`,
-`--ts-root-home`, and `--ts-unit-dirs` are compiled out of release builds, so they are refused as
-unknown options. After installing, check the unit sources and confirm their arguments contain
-none of the test inputs:
+After installing, run both checks: the first lists the options the installed units pass, and the second shows the source file of each unit.
 
 ```sh
 systemctl cat conet-node.service conet-signer.service conet-node-first-start.service \
-  | grep -cE -- '--(insecure|passwd-file|proc-dir|systemd-creds|systemd-run|ts-home-base|ts-root-home|ts-unit-dirs)'   # must print 0
+  | grep -oE -- ' --[a-z][a-z-]*' | sort -u   # options the units pass; compare with the packaged /usr/lib units
 systemctl cat conet-node.service conet-signer.service conet-node-first-start.service | grep -E '^# /'   # only /usr/lib/... paths, no drop-in
 ```

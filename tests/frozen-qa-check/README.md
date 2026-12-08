@@ -14,8 +14,9 @@ Design:
 ## Allowed forms (the only exemptions)
 
 1. Test-only locations: repo-root `tests/` (including this directory),
-   `crates/<crate>/tests/`, `scripts/test_*.py`, and the S7 section of
-   `deploy/apt/README.md` (from its heading to the next `## ` heading or EOF).
+   `crates/<crate>/tests/`, and `scripts/test_*.py`. The former S7 section of
+   `deploy/apt/README.md` has no allowance since manifest 1.4.0 (removed); that
+   README is counted in full.
 2. Rust gates: `#[cfg(test)]` and `#[cfg(feature = "test-fault")]` on an item,
    statement, block, struct field, enum variant or array element; file-level
    `#![cfg(test)]` or `#![cfg(feature = "test-fault")]` allows the whole file.
@@ -65,7 +66,7 @@ the location at baseline 45c5ab32, and the binding.
 | # | Allowance | Basis | Location (45c5ab32) | Binding |
 |---|---|---|---|---|
 | 1 | `tests/`, `crates/*/tests/`, `scripts/test_*.py` | CHK1 | — | path |
-| 2 | S7 section, `deploy/apt/README.md` | CHK1 | 265–285 | heading line |
+| 2 | (removed in 1.4.0) S7 section, `deploy/apt/README.md` | CHK1 | 265–285 | none; no allowance |
 | 3 | Rust gates `cfg(test)`, `cfg(feature = "test-fault")` | CHK1 | per item | attribute |
 | 4 | Form 1: whole item inside the gate | J1212 | — | gate extent |
 | 5 | Form 2: empty `cfg(not)` no-op with matching signature | J1212 | `atomic.rs:69–71` | signature equals gated fn |

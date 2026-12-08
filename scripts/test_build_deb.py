@@ -167,9 +167,11 @@ class Stage(unittest.TestCase):
         for hook in ("--passwd-file", "--proc-dir", "--systemd-creds", "--systemd-run", "--ts-home-base", "--ts-root-home", "--ts-unit-dirs"):
             for text in (first, signer, node):
                 self.assertNotIn(hook, text, hook)
-        readme = (root / "README.md").read_text()
-        for hook in ("--passwd-file", "--proc-dir", "--systemd-creds", "--systemd-run", "--ts-home-base", "--ts-root-home", "--ts-unit-dirs"):
-            self.assertIn(hook, readme, f"README S7 note does not list {hook}")
+        # The READMEs must not name test-only options (the S7 note was removed; keep it out).
+        for readme_path in (b.ROOT / "README.md", root / "README.md"):
+            readme = readme_path.read_text()
+            for hook in ("--insecure", "--evidence-log", "--passwd-file", "--proc-dir", "--systemd-creds", "--systemd-run", "--ts-home-base", "--ts-root-home", "--ts-unit-dirs"):
+                self.assertNotIn(hook, readme, f"{readme_path} names test-only option {hook}")
         self.assertIn("ExecStart=/usr/lib/conet-node/conet-signer first-start", first)
         self.assertIn("\nRequires=conet-node-first-start.service\n", signer)
         self.assertIn("conet-node-first-start.service", [w for l in signer.splitlines() if l.startswith("After=") for w in l[6:].split()])

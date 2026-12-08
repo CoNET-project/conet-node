@@ -17,7 +17,6 @@ RESULT line. Line contents are never printed.
 Allowed (not counted):
   - repo-root tests/ and crates/<crate>/tests/ (see identifiers.json)
   - scripts/test_*.py
-  - the S7 section of deploy/apt/README.md (section-bound)
   - Rust items, statements, blocks, fields, variants and array elements gated by
     #[cfg(test)] or #[cfg(feature = "test-fault")]; file-level #![cfg(...)]
   - form 2: #[cfg(not(feature = "test-fault"))] on an empty fn whose signature

@@ -1,5 +1,5 @@
 {
-  "manifest_version": "1.3.0",
+  "manifest_version": "1.4.0",
   "scope": "conet-node Rust tree at one commit: crates/*, tools/*, scripts/*, deploy/*, root build scripts and .github/workflows. Frozen-source scan; not a build.",
   "change_rule": "Add or change an entry in the same commit that introduces a new QA code type (Global dev rules: 合入 main 前拦截 QA 代码, item 5). Never rename, split or move an identifier to pass the check (item 6). Line references are at baseline 45c5ab32.",
   "identifiers": [
@@ -19,7 +19,7 @@
       "id": "--passwd-file",
       "kind": "literal",
       "pattern": "--passwd-file",
-      "source": "crates/si-signer/src/main.rs:52 VALUE_FLAGS (ungated), :76 TEST_HOOK_FLAGS (ungated), :192 first-start read (ungated); TF3e section 2.2; deploy/apt/README.md S7 section"
+      "source": "crates/si-signer/src/main.rs:52 VALUE_FLAGS (ungated), :76 TEST_HOOK_FLAGS (ungated), :192 first-start read (ungated); TF3e section 2.2"
     },
     {
       "id": "--proc-dir",
@@ -185,13 +185,7 @@
     "form 2 (allowed): #[cfg(not(feature = \"test-fault\"))] on an empty fn (no statements) whose parameter types and return type equal those of the #[cfg(feature = \"test-fault\")] fn of the same name in the same file. A statement in the no-op body, a signature mismatch or a missing gated counterpart is counted.",
     "#[cfg(not(...))] other than form 2 is NOT a gate and is always counted"
   ],
-  "s7_sections": [
-    {
-      "path": "deploy/apt/README.md",
-      "start_line": "## Test-only inputs in release builds (S7)",
-      "section_ends": "before the next line that starts with '## ', or at end of file. Only lines in this section are allowed; the rest of the README is counted."
-    }
-  ],
+  "s7_sections": [],
   "packaging_recipes": [
     {"regex": "^scripts/build_[^/]*\\.py$", "example": "scripts/build_deb.py"},
     {"regex": "^scripts/build[-_][^/]*\\.sh$", "example": "(none today)"},

@@ -81,12 +81,6 @@ def run_check(repo, commit):
     return proc.returncode, hits, header_ok, out
 
 
-def load_s7_anchor():
-    with open(os.path.join(HERE, "identifiers.json"), "rb") as handle:
-        manifest = json.loads(handle.read().decode("utf-8"))
-    return manifest["s7_sections"][0]["start_line"]
-
-
 STORE_PATH = "crates/conet-node/src/store.rs"
 # Shape of the store.rs read fault (J1239 item 4), 1-based lines: 2-5 gated twin, 6-9 cfg(not) no-op,
 # 11 and 16 bound call sites. Line 6 (the cfg(not) attribute) is allowed by J1270 site 2 while the
@@ -251,9 +245,9 @@ CASES = [
         0,
     ),
     (
-        "S7 section of deploy/apt/README.md is allowed, the rest of the file is not",
-        {"deploy/apt/README.md": "# Title\n\n" + load_s7_anchor() + "\n\n`--proc-dir` inside the list\n\n## Other\n\n`--proc-dir` outside\n"},
-        {("deploy/apt/README.md", 9, "--proc-dir")},
+        "old S7 heading gives no allowance: --proc-dir is counted inside and outside the former section",
+        {"deploy/apt/README.md": "# Title\n\n## Test-only inputs in release builds (S7)\n\n`--proc-dir` inside the list\n\n## Other\n\n`--proc-dir` outside\n"},
+        {("deploy/apt/README.md", 5, "--proc-dir"), ("deploy/apt/README.md", 9, "--proc-dir")},
         1,
     ),
     (
