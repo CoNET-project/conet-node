@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""frozen-qa-check: find QA identifiers in one frozen conet-node commit.
+
+Usage (run with -I, standard library only):
+
+    /usr/bin/python3 -I tests/frozen-qa-check/check.py --repo <git-repo> --commit <sha>
+
+The checker reads only committed objects of the requested commit (git ls-tree
+and git cat-file --batch). It never reads the working tree or any built
+artifact. The identifier manifest (identifiers.json) and this file come from the
+checker's own directory.
+
+Exit status: 0 = no hits, 1 = one or more hits, 2 = usage or git error.
+Output: a header line, one "HIT <file>:<line> <identifier>" line per hit, and a
+RESULT line. Line contents are never printed.
+
+Allowed locations (a hit inside these is not counted):
+  - repo-root tests/ and crates/<crate>/tests/ (see identifiers.json)
+  - scripts/test_*.py
+  - the S7 section of deploy/apt/README.md (section-bound, not the whole file)
+  - Rust items or blocks gated by #[cfg(test)] or #[cfg(feature = "test-fault")],
+    including inner #![cfg(...)] file gates
+Comments are not counted in Rust files (they are not compiled). Strings and code are.
+"""
+
+import argparse
+import bisect
+import json
+import os
+import re
+import subprocess
+import sys
+
+CHECKER_VERSION = "1.0.0"
+GIT_BIN = "/usr/bin/git"
+GIT_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+HERE = os.path.dirname(os.path.abspath(__file__))
+MANIFEST_PATH = os.path.join(HERE, "identifiers.json")
+NUL = "\x00"
+
+ATTR_TEST_RE = re.compile(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]')
+ATTR_FAULT_RE = re.compile(r'#\[\s*cfg\s*\(\s*feature\s*=\s*"test-fault"\s*\)\s*\]')
+INNER_GATE_RE = re.compile(r'#!\[\s*cfg\s*\(\s*(?:test|feature\s*=\s*"test-fault")\s*\)\s*\]')
+# Tokens that start a comment, a string, a char literal or a lifetime, or a raw string.
+RUST_TOKEN_RE = re.compile(r'//|/\*|\bb"|"|\bb\'|\'|\b(?:br|r)(?P<h>#*)"')
+# Element-level attribute detection: a struct field or an enum variant follows the attribute.
+FIELD_AFTER_RE = re.compile(r'\s*(?:pub(?:\([^)]*\))?\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:(?!:)')
+VARIANT_AFTER_RE = re.compile(r'\s*[A-Z][A-Za-z0-9_]*\s*[,}(]')
+FEATURES_HEADER_RE = re.compile(r'^\[features\]\s*(?:#.*)?$')
+DEFAULT_KEY_RE = re.compile(r'^default\s*=')
+
+
+class CheckError(Exception):
+    pass
+
+
+def run_git(repo, args, stdin_bytes=b""):
+    cmd = [GIT_BIN, "-C", repo] + list(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=GIT_ENV,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CheckError("git %s could not run (%s)" % (args[0], exc.__class__.__name__))
+    if proc.returncode != 0:
+        raise CheckError("git %s failed (exit %d)" % (args[0], proc.returncode))
+    return proc.stdout
+
+
+def load_manifest():
+    try:
+        with open(MANIFEST_PATH, "rb") as handle:
+            manifest = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CheckError("manifest unreadable (%s)" % exc.__class__.__name__)
+    for key in ("manifest_version", "identifiers", "allowed_locations", "s7_sections", "packaging_recipes", "structural"):
+        if key not in manifest:
+            raise CheckError("manifest missing key %s" % key)
+    ids = [entry["id"] for entry in manifest["identifiers"]]
+    if len(ids) != len(set(ids)):
+        raise CheckError("manifest has duplicate identifier ids")
+    return manifest
+
+
+def compile_identifiers(manifest):
+    compiled = []
+    for entry in manifest["identifiers"]:
+        kind = entry["kind"]
+        if kind == "literal":
+            regex = r"(?<![A-Za-z0-9_])" + re.escape(entry["pattern"]) + r"(?![A-Za-z0-9_])"
+        elif kind == "regex":
+            regex = entry["pattern"]
+        else:
+            raise CheckError("manifest identifier kind unknown")
+        compiled.append((entry["id"], re.compile(regex)))
+    return compiled
+
+
+def parse_ls_tree(raw):
+    entries = []
+    for record in raw.split(b"\x00"):
+        if not record:
+            continue
+        tab = record.find(b"\t")
+        if tab < 0:
+            raise CheckError("malformed ls-tree record")
+        meta = record[:tab].split(b" ")
+        if len(meta) != 3:
+            raise CheckError("malformed ls-tree metadata")
+        mode, typ, oid = (part.decode("ascii") for part in meta)
+        path = record[tab + 1:].decode("utf-8", errors="surrogateescape")
+        entries.append((mode, typ, oid, path))
+    return entries
+
+
+def read_blobs(repo, oids):
+    unique = sorted(set(oids))
+    if not unique:
+        return {}
+    raw = run_git(repo, ["cat-file", "--batch"], ("\n".join(unique) + "\n").encode("ascii"))
+    blobs = {}
+    pos = 0
+    for oid in unique:
+        eol = raw.find(b"\n", pos)
+        if eol < 0:
+            raise CheckError("cat-file output truncated")
+        header = raw[pos:eol].split(b" ")
+        pos = eol + 1
+        if len(header) != 3 or header[0].decode("ascii") != oid or header[1] != b"blob":
+            raise CheckError("object is not a readable blob")
+        size = int(header[2])
+        blobs[oid] = raw[pos:pos + size]
+        pos += size + 1
+    return blobs
+
+
+def rust_views(text):
+    """Return (masked, code). masked: comments blanked, strings kept.
+    code: comments and strings replaced by NUL, so brace and bracket scans see code only."""
+    n = len(text)
+    masked = list(text)
+    code = list(text)
+
+    def blank(start, end, comment):
+        for k in range(start, end):
+            code[k] = NUL
+            if comment and text[k] != "\n":
+                masked[k] = " "
+
+    pos = 0
+    while True:
+        m = RUST_TOKEN_RE.search(text, pos)
+        if m is None:
+            break
+        start = m.start()
+        tok = m.group(0)
+        if tok == "//":
+            end = text.find("\n", start)
+            end = n if end < 0 else end
+            blank(start, end, True)
+            pos = end
+        elif tok == "/*":
+            depth = 1
+            j = start + 2
+            while j < n and depth > 0:
+                if text.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            end = min(j, n)
+            blank(start, end, True)
+            pos = end
+        elif tok in ('"', 'b"'):
+            quote = m.end() - 1
+            j = quote + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            end = min(j + 1, n)
+            blank(start, end, False)
+            pos = end
+        elif tok in ("'", "b'"):
+            quote = m.end() - 1
+            if quote + 1 < n and text[quote + 1] == "\\":
+                j = quote + 3
+                while j < n and text[j] != "'":
+                    j += 1
+                end = min(j + 1, n)
+                blank(start, end, False)
+                pos = end
+            elif quote + 2 < n and text[quote + 2] == "'":
+                end = quote + 3
+                blank(start, end, False)
+                pos = end
+            else:
+                pos = m.end()  # lifetime or label: not a literal
+        else:
+            hashes = m.group("h")
+            close = '"' + hashes
+            k = text.find(close, m.end())
+            end = n if k < 0 else k + len(close)
+            blank(start, end, False)
+            pos = end
+    return "".join(masked), "".join(code)
+
+
+def match_brace(code, j):
+    depth = 0
+    k = j
+    while k < len(code):
+        c = code[k]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    return len(code) - 1
+
+
+def prev_code_char(code, idx):
+    j = idx - 1
+    while j >= 0 and (code[j].isspace() or code[j] == NUL):
+        j -= 1
+    return code[j] if j >= 0 else ""
+
+
+def element_end(code, start):
+    depth = 0
+    j = start
+    while j < len(code):
+        c = code[j]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return j
+            depth -= 1
+        elif c == "," and depth == 0:
+            return j
+        j += 1
+    return len(code)
+
+
+def statement_end(code, start):
+    depth = 0
+    j = start
+    while j < len(code):
+        c = code[j]
+        if c == "{":
+            k = match_brace(code, j)
+            if depth == 0:
+                return k + 1
+            j = k + 1
+            continue
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            if depth == 0:
+                return j
+            depth -= 1
+        elif c == "}":
+            return j
+        elif c == ";" and depth == 0:
+            return j + 1
+        j += 1
+    return len(code)
+
+
+def gated_item_end(code, attr_start, after):
+    prev = prev_code_char(code, attr_start)
+    rest = code[after:after + 256]
+    if prev in (",", "(", "[") or FIELD_AFTER_RE.match(rest) or VARIANT_AFTER_RE.match(rest):
+        return element_end(code, after)
+    return statement_end(code, after)
+
+
+def rust_gate_intervals(masked, code):
+    intervals = []
+    for regex in (ATTR_TEST_RE, ATTR_FAULT_RE):
+        for m in regex.finditer(masked):
+            start = m.start()
+            if code[start] == NUL:  # attribute text inside a string
+                continue
+            intervals.append((start, gated_item_end(code, start, m.end())))
+    return intervals
+
+
+def rust_file_is_test_only(masked, code):
+    for m in INNER_GATE_RE.finditer(masked):
+        if code[m.start()] != NUL:
+            return True
+    return False
+
+
+def in_intervals(pos, intervals):
+    for start, end in intervals:
+        if start <= pos < end:
+            return True
+    return False
+
+
+def allowed_location(path, manifest):
+    for rule in manifest["allowed_locations"]:
+        if re.search(rule["regex"], path):
+            return rule["id"]
+    return None
+
+
+def is_packaging_recipe(path, manifest):
+    for rule in manifest["packaging_recipes"]:
+        if re.search(rule["regex"], path):
+            return True
+    return False
+
+
+def s7_line_range(path, text, manifest):
+    for section in manifest["s7_sections"]:
+        if section["path"] != path:
+            continue
+        lines = text.split("\n")
+        for idx, line in enumerate(lines):
+            if line.rstrip("\r") == section["start_line"]:
+                end = len(lines)
+                for k in range(idx + 1, len(lines)):
+                    if lines[k].startswith("## "):
+                        end = k
+                        break
+                return (idx, end)
+        return None
+    return None
+
+
+def cargo_default_lines(text, forbidden):
+    lines = text.split("\n")
+    in_features = False
+    found = []
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if stripped.startswith("["):
+            in_features = FEATURES_HEADER_RE.match(stripped) is not None
+            idx += 1
+            continue
+        if in_features and DEFAULT_KEY_RE.match(stripped):
+            block = []
+            depth = 0
+            opened = False
+            end = idx
+            while True:
+                line = lines[end]
+                block.append(line)
+                depth += line.count("[") - line.count("]")
+                if "[" in line:
+                    opened = True
+                if not opened or depth <= 0 or end + 1 >= len(lines):
+                    break
+                end += 1
+            value = "\n".join(block)
+            for token in forbidden:
+                if re.search(r'["\']' + re.escape(token) + r'["\']', value):
+                    found.append(idx + 1)
+                    break
+            idx = end + 1
+            continue
+        idx += 1
+    return found
+
+
+def scan_rust_or_text(path, text, compiled, manifest):
+    hits = []
+    if path.endswith(".rs"):
+        masked, code = rust_views(text)
+        if rust_file_is_test_only(masked, code):
+            return hits
+        gates = rust_gate_intervals(masked, code)
+        scan = masked
+    else:
+        gates = []
+        scan = text
+    s7 = s7_line_range(path, text, manifest)
+    newlines = [m.start() for m in re.finditer("\n", scan)]
+    for ident, regex in compiled:
+        for m in regex.finditer(scan):
+            pos = m.start()
+            if gates and in_intervals(pos, gates):
+                continue
+            line_idx = bisect.bisect_right(newlines, pos)
+            if s7 is not None and s7[0] <= line_idx < s7[1]:
+                continue
+            hits.append((path, line_idx + 1, ident))
+    return hits
+
+
+def structural_hits(path, text, manifest):
+    hits = []
+    structural = manifest["structural"]
+    if os.path.basename(path) == "Cargo.toml" and allowed_location(path, manifest) is None:
+        for line_no in cargo_default_lines(text, structural["cargo_default_forbidden"]):
+            hits.append((path, line_no, "structural:default-features-test-fault"))
+    if is_packaging_recipe(path, manifest):
+        for line_no, line in enumerate(text.split("\n"), 1):
+            if "--features" in line and "--features" in structural["recipe_forbidden"]:
+                hits.append((path, line_no, "structural:recipe-features"))
+            if "test-fault" in line and "test-fault" in structural["recipe_forbidden"]:
+                hits.append((path, line_no, "structural:recipe-test-fault"))
+    return hits
+
+
+def scan(repo, commit_arg):
+    if not re.fullmatch(r"[0-9a-f]{7,40}", commit_arg):
+        raise CheckError("commit must be 7 to 40 lowercase hexadecimal characters")
+    manifest = load_manifest()
+    compiled = compile_identifiers(manifest)
+    full = run_git(repo, ["rev-parse", "--verify", "--quiet", commit_arg + "^{commit}"]).decode("ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", full):
+        raise CheckError("commit did not resolve to a full object name")
+    entries = parse_ls_tree(run_git(repo, ["ls-tree", "-r", "-z", "--full-tree", full]))
+    blobs = read_blobs(repo, [oid for _mode, typ, oid, _path in entries if typ == "blob"])
+    hits = []
+    for _mode, typ, oid, path in entries:
+        if typ != "blob":
+            continue
+        text = blobs[oid].decode("utf-8", errors="replace")
+        if allowed_location(path, manifest) is None:
+            hits.extend(scan_rust_or_text(path, text, compiled, manifest))
+        hits.extend(structural_hits(path, text, manifest))
+    return full, manifest, hits
+
+
+def printable(path):
+    return path.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Find QA identifiers in a frozen commit.")
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--commit", required=True)
+    args = parser.parse_args(argv)
+    try:
+        full, manifest, hits = scan(args.repo, args.commit)
+    except CheckError as exc:
+        sys.stderr.write("frozen-qa-check ERROR: %s\n" % exc)
+        return 2
+    hits.sort(key=lambda item: (item[0], item[1], item[2]))
+    sys.stdout.write(
+        "frozen-qa-check checker=%s manifest=%s commit=%s hits=%d\n"
+        % (CHECKER_VERSION, manifest["manifest_version"], full, len(hits))
+    )
+    for path, line_no, ident in hits:
+        sys.stdout.write("HIT %s:%d %s\n" % (printable(path), line_no, ident))
+    sys.stdout.write("RESULT %s\n" % ("PASS" if not hits else "FAIL"))
+    return 0 if not hits else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

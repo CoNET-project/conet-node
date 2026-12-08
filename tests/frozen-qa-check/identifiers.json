@@ -1,0 +1,193 @@
+{
+  "manifest_version": "1.0.0",
+  "scope": "conet-node Rust tree at one commit: crates/*, tools/*, scripts/*, deploy/*, root build scripts and .github/workflows. Frozen-source scan; not a build.",
+  "change_rule": "Add or change an entry in the same commit that introduces a new QA code type (Global dev rules: 合入 main 前拦截 QA 代码, item 5). Never rename, split or move an identifier to pass the check (item 6). Line references are at baseline 45c5ab32.",
+  "identifiers": [
+    {
+      "id": "--insecure-dev-keys",
+      "kind": "literal",
+      "pattern": "--insecure-dev-keys",
+      "source": "crates/conet-node/src/main.rs:197 (inside test-fault gate at :196); scripts/build_deb.py:40 TEST_INPUT_MARKERS; tools/mixnet/run.sh:62; tools/webrtc-browser-test/run.sh:17; TF1/TF3 receipts"
+    },
+    {
+      "id": "--insecure-kek-file",
+      "kind": "literal",
+      "pattern": "--insecure-kek-file",
+      "source": "crates/si-signer/src/main.rs:48-49 (test-fault gate on the array element), :166-170 (gate), :510; scripts/build_deb.py:40 TEST_INPUT_MARKERS; TF3e section 2.2"
+    },
+    {
+      "id": "--passwd-file",
+      "kind": "literal",
+      "pattern": "--passwd-file",
+      "source": "crates/si-signer/src/main.rs:52 VALUE_FLAGS (ungated), :76 TEST_HOOK_FLAGS (ungated), :192 first-start read (ungated); TF3e section 2.2; deploy/apt/README.md S7 section"
+    },
+    {
+      "id": "--proc-dir",
+      "kind": "literal",
+      "pattern": "--proc-dir",
+      "source": "crates/si-signer/src/main.rs:54 VALUE_FLAGS (ungated), :77 TEST_HOOK_FLAGS (ungated), :213 first-start read (ungated); TF3e section 2.2"
+    },
+    {
+      "id": "--systemd-creds",
+      "kind": "literal",
+      "pattern": "--systemd-creds",
+      "source": "crates/si-signer/src/main.rs:59 VALUE_FLAGS (ungated), :78 TEST_HOOK_FLAGS (ungated), :205 first-start read (ungated); TF3e section 2.2"
+    },
+    {
+      "id": "--systemd-run",
+      "kind": "literal",
+      "pattern": "--systemd-run",
+      "source": "crates/si-signer/src/main.rs:60 VALUE_FLAGS (ungated), :79 TEST_HOOK_FLAGS (ungated), :204 first-start read (ungated); TF3e section 2.2"
+    },
+    {
+      "id": "--ts-home-base",
+      "kind": "literal",
+      "pattern": "--ts-home-base",
+      "source": "crates/si-signer/src/main.rs:63 VALUE_FLAGS (ungated), :80 TEST_HOOK_FLAGS (ungated), :189 first-start read (ungated); TF3e section 2.2"
+    },
+    {
+      "id": "--ts-root-home",
+      "kind": "literal",
+      "pattern": "--ts-root-home",
+      "source": "crates/si-signer/src/main.rs:64 VALUE_FLAGS (ungated), :81 TEST_HOOK_FLAGS (ungated), :190 first-start read (ungated); TF3e section 2.2"
+    },
+    {
+      "id": "--ts-unit-dirs",
+      "kind": "literal",
+      "pattern": "--ts-unit-dirs",
+      "source": "crates/si-signer/src/main.rs:65 VALUE_FLAGS (ungated), :82 TEST_HOOK_FLAGS (ungated), :206 first-start read (ungated); TF3e section 2.2"
+    },
+    {
+      "id": "TEST_HOOK_FLAGS",
+      "kind": "literal",
+      "pattern": "TEST_HOOK_FLAGS",
+      "source": "crates/si-signer/src/main.rs:75 (ungated table of the seven test-override flags), :88 (ungated use), :451 (test module)"
+    },
+    {
+      "id": "test_hook_flag",
+      "kind": "literal",
+      "pattern": "test_hook_flag",
+      "source": "crates/si-signer/src/main.rs:87 (ungated fn), :159-160 (cfg(not) refusal branch, ungated)"
+    },
+    {
+      "id": "test-fault",
+      "kind": "literal",
+      "pattern": "test-fault",
+      "source": "Cargo feature and cfg name: crates/conet-node/Cargo.toml:11,46; crates/si-signer/Cargo.toml:15,36; ungated uses at crates/si-signer/src/main.rs:74,86 (cfg_attr), :159,176 (cfg not), crates/si-signer/src/atomic.rs:69 (cfg not); tools/mixnet/run.sh:32; tools/webrtc-browser-test/run.sh:14"
+    },
+    {
+      "id": "fail_reads_for",
+      "kind": "literal",
+      "pattern": "fail_reads_for",
+      "source": "Dev-side list (TF1). crates/conet-node/src/store.rs:389 (test-fault gate at :388); test callers under crates/conet-node/tests/ (allowed)"
+    },
+    {
+      "id": "read_fault",
+      "kind": "literal",
+      "pattern": "read_fault",
+      "source": "Dev-side list (TF1). crates/conet-node/src/store.rs:164 (gate :163), :239 (gate :238), :390 and :395 (gated)"
+    },
+    {
+      "id": "injected_read_fault",
+      "kind": "literal",
+      "pattern": "injected_read_fault",
+      "source": "Dev-side list (TF1). crates/conet-node/src/store.rs:370 and :450 (calls), :393 (fn declaration): not gated, only the body statement at :394 is gated. Hits in production source."
+    },
+    {
+      "id": "injected read error",
+      "kind": "literal",
+      "pattern": "injected read error",
+      "source": "crates/conet-node/src/store.rs:401 (inside the test-fault gate :394-404); TF3e section 5 item 3"
+    },
+    {
+      "id": "injected.read.error",
+      "kind": "literal",
+      "pattern": "injected.read.error",
+      "source": "Dev-side list (TF1). Not present in dotted form at 45c5ab32; kept to block regressions"
+    },
+    {
+      "id": "fault-point-call",
+      "kind": "regex",
+      "pattern": "\\bfault\\(\"",
+      "source": "crates/si-signer/src/atomic.rs:123 and :128: fault points called from the production write path (the release fn is a no-op)"
+    },
+    {
+      "id": "fn fault(",
+      "kind": "regex",
+      "pattern": "\\bfn fault\\(",
+      "source": "crates/si-signer/src/atomic.rs:59 (test-fault gate at :58) and :71 (cfg(not) no-op, ungated)"
+    },
+    {
+      "id": "CONET_TEST_FAULT",
+      "kind": "literal",
+      "pattern": "CONET_TEST_FAULT",
+      "source": "Env switch. crates/si-signer/src/atomic.rs:60 (inside gate :58); crates/si-signer/tests/first_start.rs:470 (tests/, allowed); atomic.rs:56 is a comment (not counted)"
+    },
+    {
+      "id": "CONET_TEST_FAULT_MARKER",
+      "kind": "literal",
+      "pattern": "CONET_TEST_FAULT_MARKER",
+      "source": "Env switch. crates/si-signer/src/atomic.rs:61 (inside gate :58); crates/si-signer/tests/first_start.rs:471 (tests/, allowed)"
+    },
+    {
+      "id": "qa-identifier",
+      "kind": "regex",
+      "pattern": "\\bqa[A-Z_][A-Za-z0-9_]*\\b",
+      "source": "Global dev rules, 正式版去 QA (Beamio execution note): qa-prefixed identifiers such as qaSendId. No hit at 45c5ab32; kept to block regressions"
+    },
+    {
+      "id": "qa-env-switch",
+      "kind": "regex",
+      "pattern": "\\b[A-Z][A-Z0-9_]*QA_[A-Z0-9_]+\\b",
+      "source": "Global dev rules, QA switches and environment variables. IPFS_QA_DIR and IPFS_QA_KEY_FILE appear only in crates/conet-node/tests/ and scripts/test_deploy_apt.py (allowed)"
+    },
+    {
+      "id": "@qa-",
+      "kind": "literal",
+      "pattern": "@qa-",
+      "source": "CL exclusion-list.json markers (begin/end). Not used in conet-node today; kept to block a future marker-based QA block"
+    }
+  ],
+  "allowed_locations": [
+    {
+      "id": "tests-dir",
+      "regex": "^tests/",
+      "meaning": "repo-root tests/, including tests/frozen-qa-check/ (this checker and its manifest)"
+    },
+    {
+      "id": "crate-tests-dir",
+      "regex": "^crates/[^/]+/tests/",
+      "meaning": "Cargo integration tests of each crate; cargo build --release does not compile them"
+    },
+    {
+      "id": "scripts-test",
+      "regex": "^scripts/test_[^/]*\\.py$",
+      "meaning": "packager self-test scripts"
+    }
+  ],
+  "rust_gates": [
+    "#[cfg(test)] on an item, statement, block, struct field, enum variant or array element",
+    "#[cfg(feature = \"test-fault\")] on the same forms",
+    "#![cfg(test)] and #![cfg(feature = \"test-fault\")] at file level (whole file allowed)",
+    "#[cfg(not(...))] is NOT a gate and is always counted"
+  ],
+  "s7_sections": [
+    {
+      "path": "deploy/apt/README.md",
+      "start_line": "## Test-only inputs in release builds (S7)",
+      "section_ends": "before the next line that starts with '## ', or at end of file. Only lines in this section are allowed; the rest of the README is counted."
+    }
+  ],
+  "packaging_recipes": [
+    {"regex": "^scripts/build_[^/]*\\.py$", "example": "scripts/build_deb.py"},
+    {"regex": "^scripts/build[-_][^/]*\\.sh$", "example": "(none today)"},
+    {"regex": "^build[-_][^/]*\\.sh$", "example": "build-wasm.sh"},
+    {"regex": "^deploy/(?:[^/]+/)*[^/]+\\.(?:sh|py)$", "example": "(none today)"},
+    {"regex": "^\\.github/workflows/[^/]+\\.ya?ml$", "example": ".github/workflows/ci.yml"}
+  ],
+  "structural": {
+    "cargo_default_forbidden": ["test-fault"],
+    "recipe_forbidden": ["--features", "test-fault"],
+    "note": "Structural hits are reported as structural:<rule>. default-features check covers every Cargo.toml outside tests/. Recipe check covers packaging_recipes. Identifier scan still applies to the same files."
+  }
+}
