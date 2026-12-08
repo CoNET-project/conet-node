@@ -130,12 +130,7 @@ async fn send_with_websocket_metadata(addr: SocketAddr, head: &str, body: &str) 
     send_with_headers(addr, head, body, &METADATA).await
 }
 
-async fn send_with_headers(
-    addr: SocketAddr,
-    head: &str,
-    body: &str,
-    headers: &[&str],
-) -> String {
+async fn send_with_headers(addr: SocketAddr, head: &str, body: &str, headers: &[&str]) -> String {
     let mut s = TcpStream::connect(addr).await.unwrap();
     let extra: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
     let req = format!(
