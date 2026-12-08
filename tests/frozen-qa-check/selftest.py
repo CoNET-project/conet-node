@@ -87,6 +87,46 @@ def load_s7_anchor():
     return manifest["s7_sections"][0]["start_line"]
 
 
+STORE_PATH = "crates/conet-node/src/store.rs"
+# Shape of the store.rs read fault (J1239 item 4), 1-based lines: 2-5 gated twin, 6-9 cfg(not) no-op,
+# 11 and 16 bound call sites. Line 6 (the cfg(not) attribute) is counted for "test-fault": form 2
+# needs an empty body and the no-op body is Ok(()), so no rule covers that attribute.
+STORE_TWIN = [
+    "impl Store {",
+    "    #[cfg(feature = \"test-fault\")]",
+    "    fn injected_read_fault(&self, _key: &str) -> Result<(), redb::Error> {",
+    "        Ok(())",
+    "    }",
+    "    #[cfg(not(feature = \"test-fault\"))]",
+    "    fn injected_read_fault(&self, _key: &str) -> Result<(), redb::Error> {",
+    "        Ok(())",
+    "    }",
+    "    fn read(&self, key: &str) -> Result<(), redb::Error> {",
+    "        self.injected_read_fault(&key)?;",
+    "        Ok(())",
+    "    }",
+    "    fn read_chain(&self, key: &str) -> Result<(), redb::Error> {",
+    "        self.step()",
+    "            .injected_read_fault(key)",
+    "    }",
+    "}",
+]
+STORE_UNBOUND_TAIL = [
+    "    fn unbound(&self, other: &str) -> Result<(), redb::Error> {",
+    "        self.injected_read_fault(other)?;",
+    "        Ok(())",
+    "    }",
+    "}",
+]
+STORE_AGAIN_TAIL = [
+    "    fn again(&self, key: &str) -> Result<(), redb::Error> {",
+    "        self.injected_read_fault(&key)?;",
+    "        Ok(())",
+    "    }",
+    "}",
+]
+STORE_TWIN_LINE = "\n".join(STORE_TWIN) + "\n"
+
 CASES = [
     (
         "unguarded --proc-dir in production source is counted",
@@ -313,12 +353,52 @@ CASES = [
         0,
     ),
     (
+        "store.rs read fault (J1239 item 4): bound lines with the gated twin are allowed; the cfg(not) attribute is counted",
+        {STORE_PATH: STORE_TWIN_LINE},
+        {(STORE_PATH, 6, "test-fault")},
+        1,
+    ),
+    (
+        "store.rs read fault: an unbound new injected_read_fault call is counted",
+        {STORE_PATH: "\n".join(STORE_TWIN[:-1] + STORE_UNBOUND_TAIL) + "\n"},
+        {(STORE_PATH, 6, "test-fault"), (STORE_PATH, 19, "injected_read_fault")},
+        1,
+    ),
+    (
+        "store.rs read fault: removing the test-fault gated twin voids all three allowances",
+        {STORE_PATH: "\n".join([STORE_TWIN[0]] + STORE_TWIN[5:]) + "\n"},
+        {
+            (STORE_PATH, 2, "test-fault"),
+            (STORE_PATH, 3, "injected_read_fault"),
+            (STORE_PATH, 7, "injected_read_fault"),
+            (STORE_PATH, 12, "injected_read_fault"),
+        },
+        1,
+    ),
+    (
+        "store.rs read fault: a second copy of a bound call site exceeds max_hits and is counted",
+        {STORE_PATH: "\n".join(STORE_TWIN[:-1] + STORE_AGAIN_TAIL) + "\n"},
+        {(STORE_PATH, 6, "test-fault"), (STORE_PATH, 19, "injected_read_fault")},
+        1,
+    ),
+    (
         "clean tree has no hits",
         {"README.md": "no identifiers here\n", "crates/demo/src/ok.rs": "pub fn ok() {}\n"},
         set(),
         0,
     ),
 ]
+
+
+def check_store_allowances():
+    """The read-fault allowances are fixed at three entries, each bound to a gated twin."""
+    with open(os.path.join(HERE, "identifiers.json"), "rb") as handle:
+        manifest = json.loads(handle.read().decode("utf-8"))
+    rules = [rule for rule in manifest["line_allowances"] if rule["path"] == STORE_PATH]
+    if len(rules) != 3 or any(rule.get("requires_gated_twin") is not True for rule in rules):
+        raise AssertionError(
+            "store.rs read-fault allowances must be exactly 3 entries, each with requires_gated_twin"
+        )
 
 
 def main():
@@ -338,6 +418,10 @@ def main():
                 raise AssertionError("%s: exit expected=%d actual=%d" % (name, expected_exit, code))
             passed += 1
             print("PASS %s" % name)
+
+        check_store_allowances()
+        passed += 1
+        print("PASS store.rs read-fault allowances are fixed at 3 entries with requires_gated_twin")
 
         repo, sha = make_repo(root, "case-error", {"README.md": "x\n"})
         code, hits, _header_ok, _out = run_check(repo, "deadbeef")

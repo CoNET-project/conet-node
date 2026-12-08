@@ -39,12 +39,17 @@ Design:
    expected line text (`line_text`), not a hash value. At run time the checker
    takes sha256 of `line_text` and of the actual stripped line and compares
    them. A changed line stops the allowance and the line is counted again.
+   With `requires_gated_twin` (J1239 item 4), the same file must also hold a fn
+   of the same name directly under `#[cfg(feature = "test-fault")]` (other
+   attributes may sit in between). The checker tests this itself; without the
+   gated fn the line is counted.
 
 Not allowed (counted): the test-override parameters and their refusal branches
 in `crates/si-signer` (`VALUE_FLAGS`, `TEST_HOOK_FLAGS`, `test_hook_flag`,
 `#[cfg(not(feature = "test-fault"))]` refusals); any other `#[cfg_attr(...)]`
-form; `injected_read_fault` declarations and calls in `store.rs` (no rule
-allows them; J1226 item 1).
+form; `injected_read_fault` declarations and calls in `store.rs` outside the
+three gated-twin rows 13–15 (J1239 item 4); the `#[cfg(not(feature = "test-fault"))]`
+attribute on the release no-op in `store.rs`, which no rule allows.
 
 ## Allowance register
 
@@ -65,9 +70,14 @@ the location at baseline 45c5ab32, and the binding.
 | 10 | `atomic.rs` `fault("before_link");` | J1226 item 2 | `:123` | line text, sha256 compared, max_hits 1 |
 | 11 | `atomic.rs` `fault("after_link");` | J1226 item 2 | `:128` | line text, sha256 compared, max_hits 1 |
 | 12 | `main.rs` `#[cfg_attr(feature = "test-fault", allow(dead_code))]` (this exact attribute only) | J1226 item 3 | `:74`, `:86` | line text, sha256 compared, max_hits 2 |
+| 13 | `store.rs` `.injected_read_fault(key)` (read path) | J1239 item 4 | `:373` | line text, sha256 compared, max_hits 1, requires gated twin (`:398`) |
+| 14 | `store.rs` `self.injected_read_fault(&key)?;` (read path) | J1239 item 4 | `:460` | line text, sha256 compared, max_hits 1, requires gated twin (`:398`) |
+| 15 | `store.rs` `fn injected_read_fault(...) -> Result<(), redb::Error> {` (release no-op, body `Ok(())`) | J1239 item 4 | `:414` | line text, sha256 compared, max_hits 1, requires gated twin (`:398`). The `cfg(not)` attribute at `:413` is not covered |
 
-Not allowed by any rule: `store.rs` `injected_read_fault` (J1226 item 1: the
-product code is changed by TF4d, and the checker counts it as is).
+Not allowed by any rule: the `#[cfg(not(feature = "test-fault"))]` attribute on
+the release no-op of `store.rs` `injected_read_fault` (form 2 needs an empty
+body, and this body is `Ok(())`; the checker counts it for `test-fault`). Rows
+13–15 cover only the two call sites and the no-op `fn` line (J1239 item 4).
 
 Identifiers added by J1226 item 4 (RP1 finding, candidate EV1): `--evidence-log`
 and `evidence.jsonl`. They are counted like other QA identifiers; tests under

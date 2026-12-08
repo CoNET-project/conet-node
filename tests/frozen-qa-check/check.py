@@ -28,6 +28,10 @@ Allowed (not counted):
   - line allowances (manifest line_allowances): one file, one identifier, and
     one exact stripped line text (compared by sha256), with max_hits. A changed
     line text stops the allowance and the line is counted again.
+  - requires_gated_twin (line allowances, J1239 item 4): the allowance also needs
+    a fn of the same name in the same file directly under
+    #[cfg(feature = "test-fault")] (other attributes may sit in between). Without
+    that gated fn the line is counted.
 Not allowed (counted): #[cfg(not(...))] other than form 2; a statement after a
 gated statement in the same function; any identifier in a comment is not counted
 in Rust (comments are not compiled), but is counted in strings and code.
@@ -42,7 +46,7 @@ import re
 import subprocess
 import sys
 
-CHECKER_VERSION = "1.1.0"
+CHECKER_VERSION = "1.2.0"
 GIT_BIN = "/usr/bin/git"
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -429,6 +433,18 @@ def form2_intervals(masked, code):
     return intervals
 
 
+def gated_twin_exists(masked, code, name):
+    """True when this file holds a fn called `name` directly under #[cfg(feature = "test-fault")]
+    (other attributes may sit in between). Checked by the checker, not by a comment. Used only by
+    line allowances that set requires_gated_twin; a file without code (non-Rust) never qualifies."""
+    if code is None:
+        return False
+    for cm in re.finditer(ATTR_FAULT_FN_TMPL % re.escape(name), masked):
+        if code[cm.start()] != NUL:
+            return True
+    return False
+
+
 def rust_file_is_test_only(masked, code):
     for m in INNER_GATE_RE.finditer(masked):
         if code[m.start()] != NUL:
@@ -577,6 +593,7 @@ def exact_budget(path, manifest):
 
 def scan_text(path, text, compiled, manifest):
     hits = []
+    code = None
     if path.endswith(".rs"):
         masked, code = rust_views(text)
         if rust_file_is_test_only(masked, code):
@@ -613,10 +630,13 @@ def scan_text(path, text, compiled, manifest):
                 digest = line_digest(text_lines[line_idx])
                 allowed_here = False
                 for k, rule in enumerate(line_rules):
-                    if rule["identifier"] == ident and line_digests[k] == digest and line_budget[k] > 0:
-                        line_budget[k] -= 1
-                        allowed_here = True
-                        break
+                    if rule["identifier"] != ident or line_digests[k] != digest or line_budget[k] <= 0:
+                        continue
+                    if rule.get("requires_gated_twin") and not gated_twin_exists(scan, code, ident):
+                        continue
+                    line_budget[k] -= 1
+                    allowed_here = True
+                    break
                 if allowed_here:
                     continue
             hits.append((path, line_idx + 1, ident))

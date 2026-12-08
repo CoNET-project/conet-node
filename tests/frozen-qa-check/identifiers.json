@@ -1,5 +1,5 @@
 {
-  "manifest_version": "1.1.0",
+  "manifest_version": "1.2.0",
   "scope": "conet-node Rust tree at one commit: crates/*, tools/*, scripts/*, deploy/*, root build scripts and .github/workflows. Frozen-source scan; not a build.",
   "change_rule": "Add or change an entry in the same commit that introduces a new QA code type (Global dev rules: 合入 main 前拦截 QA 代码, item 5). Never rename, split or move an identifier to pass the check (item 6). Line references are at baseline 45c5ab32.",
   "identifiers": [
@@ -259,6 +259,36 @@
       "basis": "J1226 item 3",
       "source": "45c5ab32 crates/si-signer/src/main.rs:74 and :86 (this exact attribute only; other cfg_attr forms are counted)",
       "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; max 2 hits"
+    },
+    {
+      "path": "crates/conet-node/src/store.rs",
+      "identifier": "injected_read_fault",
+      "line_text": ".injected_read_fault(key)",
+      "max_hits": 1,
+      "requires_gated_twin": true,
+      "basis": "J1239 item 4",
+      "source": "merge/candidate-20261208 crates/conet-node/src/store.rs:373 (call in the read path, ungated); gated twin fn at :398",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin: the same file must hold a fn of the same name directly under #[cfg(feature = \"test-fault\")]; any change counts again"
+    },
+    {
+      "path": "crates/conet-node/src/store.rs",
+      "identifier": "injected_read_fault",
+      "line_text": "self.injected_read_fault(&key)?;",
+      "max_hits": 1,
+      "requires_gated_twin": true,
+      "basis": "J1239 item 4",
+      "source": "merge/candidate-20261208 crates/conet-node/src/store.rs:460 (call in the read path, ungated); gated twin fn at :398",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin: the same file must hold a fn of the same name directly under #[cfg(feature = \"test-fault\")]; any change counts again"
+    },
+    {
+      "path": "crates/conet-node/src/store.rs",
+      "identifier": "injected_read_fault",
+      "line_text": "fn injected_read_fault(&self, _key: &str) -> Result<(), redb::Error> {",
+      "max_hits": 1,
+      "requires_gated_twin": true,
+      "basis": "J1239 item 4",
+      "source": "merge/candidate-20261208 crates/conet-node/src/store.rs:414 (release no-op, body Ok(()) so form 2 does not apply); gated twin at :398. The cfg(not) attribute line at :413 is not covered by this entry",
+      "binding": "stripped line text; allowed only while sha256 of the actual line equals sha256 of line_text; requires_gated_twin: the same file must hold a fn of the same name directly under #[cfg(feature = \"test-fault\")]; any change counts again"
     }
   ]
 }
