@@ -321,9 +321,32 @@ async fn account(opts: &Dns01Opts) -> Result<Account, String> {
     Ok(acct)
 }
 
+/// Why one issuance failed. `Cache` means the certificate was issued but its files could not be
+/// written to the cache, so it is not kept; `Order` covers everything before that. The text is
+/// for tests only: it is never logged, because it can carry URLs.
+#[derive(Debug)]
+pub enum IssueError {
+    Order(String),
+    Cache(String),
+}
+
+impl From<String> for IssueError {
+    fn from(e: String) -> Self {
+        IssueError::Order(e)
+    }
+}
+
+impl std::fmt::Display for IssueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IssueError::Order(e) | IssueError::Cache(e) => f.write_str(e),
+        }
+    }
+}
+
 /// One issuance: order, TXT through the daemon, validation, CSR from a key made here.
 /// TXT records are removed afterwards whether or not the order succeeded.
-pub async fn issue(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Issued, String> {
+pub async fn issue(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Issued, IssueError> {
     std::fs::create_dir_all(&opts.cache).map_err(|e| e.to_string())?;
     let acct = account(opts).await?;
     let ids = [Identifier::Dns(opts.domain.clone())];
@@ -366,15 +389,19 @@ pub async fn issue(opts: &Dns01Opts, daemon: &DnsDaemon) -> Result<Issued, Strin
     }
     .await;
     for v in &set_values {
-        if let Err(e) = daemon.call(v, pa::OP_DELETE).await {
-            warn!(%e, "acme dns-01: TXT cleanup");
+        if daemon.call(v, pa::OP_DELETE).await.is_err() {
+            // The error text is not logged: it can carry URLs.
+            warn!(
+                class = FailureClass::AcmeError.as_str(),
+                "acme dns-01: TXT cleanup failed"
+            );
         }
     }
     let (cert_pem, key_pem) = result?;
     let issued = load_pem(cert_pem.as_bytes(), key_pem.as_bytes())?;
     let (c, k) = cert_paths(&opts.cache);
-    write_private(&k, key_pem.as_bytes()).map_err(|e| e.to_string())?;
-    write_private(&c, cert_pem.as_bytes()).map_err(|e| e.to_string())?;
+    write_private(&k, key_pem.as_bytes()).map_err(|e| IssueError::Cache(e.to_string()))?;
+    write_private(&c, cert_pem.as_bytes()).map_err(|e| IssueError::Cache(e.to_string()))?;
     Ok(issued)
 }
 
@@ -413,20 +440,36 @@ pub async fn run_with_status(
             Ok(c) => {
                 info!(domain = %opts.domain, not_after = c.not_after, "acme dns-01: certificate issued");
                 not_after = c.not_after;
+                // Reached only after both cache files were written.
+                status.cache_write_succeeded();
                 status.renewed(now_secs());
                 status.set_window(c.not_after, c.not_after - renew_before);
                 slot.set(c.key);
                 backoff = Duration::from_secs(60);
             }
-            Err(_) => {
-                // The error text is not logged: it can carry URLs. The class is the closed set.
+            Err(e) => {
+                // The error text is not logged: it can carry URLs. Only the closed classes are.
+                let cache = matches!(e, IssueError::Cache(_));
+                if cache {
+                    status.cache_write_failed();
+                }
                 let n = status.failed(FailureClass::AcmeError);
-                warn!(
-                    class = FailureClass::AcmeError.as_str(),
-                    consecutive_failures = n,
-                    retry_in = backoff.as_secs(),
-                    "acme dns-01: order failed"
-                );
+                if cache {
+                    warn!(
+                        class = "cache_store",
+                        consecutive_failures = n,
+                        retry_in = backoff.as_secs(),
+                        cache_dir = %opts.cache.display(),
+                        "acme dns-01: certificate cache write failed; the certificate is not kept"
+                    );
+                } else {
+                    warn!(
+                        class = FailureClass::AcmeError.as_str(),
+                        consecutive_failures = n,
+                        retry_in = backoff.as_secs(),
+                        "acme dns-01: order failed"
+                    );
+                }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(6 * 3600));
             }

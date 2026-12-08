@@ -7,7 +7,7 @@ mod common;
 
 use common::pebble::{bins, client, start, Pebble};
 use conet_node::acme_dns::{
-    self, issue, load_cached, verify_dns01_request, CertSlot, Dns01Opts, DnsDaemon,
+    self, issue, load_cached, verify_dns01_request, CertSlot, Dns01Opts, DnsDaemon, IssueError,
 };
 use conet_node::cert_status::{iso_utc, unix_now, CertStatus};
 use serde_json::Value;
@@ -263,7 +263,8 @@ async fn daemon_refuses_another_wallet_and_issuance_fails() {
     .await
     .err()
     .expect("a wallet the daemon does not know for this key ID gets no TXT record");
-    assert!(err.contains("dns daemon"), "{err}");
+    assert!(matches!(err, IssueError::Order(_)), "{err}");
+    assert!(err.to_string().contains("dns daemon"), "{err}");
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
     assert!(load_cached(&o).is_none());
 
@@ -289,6 +290,65 @@ async fn daemon_refuses_another_wallet_and_issuance_fails() {
     assert!(line.contains("cert_last_error=acme_error"), "{line}");
     assert!(slot.get().is_none(), "no certificate is kept");
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+/// A certificate that cannot be written to the cache is reported as `cache_error`, and the flag
+/// clears on the next successful write. Nothing is served from a failed issuance.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_cache_write_sets_cache_error_until_the_next_write() {
+    let Some((pebble, chall)) = bins() else {
+        eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
+        return;
+    };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path(), &pebble, &chall).await;
+    let node = Arc::new(wallet("nodeA"));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let url = mock_daemon(p.chall_mgmt.clone(), node.address(), accepted.clone()).await;
+    let o = opts(&p, dir.path().join("cache"), &url);
+    // A directory where the key file must go: the new key cannot be renamed onto it.
+    let blocker = o.cache.join("dns01-key.pem");
+    std::fs::create_dir_all(&blocker).unwrap();
+    let daemon = || DnsDaemon::new(&url, KEY_ID, &node.address(), node.clone());
+    let err = issue(&o, &daemon())
+        .await
+        .err()
+        .expect("the key file cannot be written");
+    assert!(matches!(err, IssueError::Cache(_)), "{err}");
+    assert!(load_cached(&o).is_none());
+
+    let slot = Arc::new(CertSlot::default());
+    let status = Arc::new(CertStatus::default());
+    let task = tokio::spawn(acme_dns::run_with_status(
+        o.clone(),
+        daemon(),
+        slot.clone(),
+        status.clone(),
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !status.cache_error() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no cache failure recorded within 120 s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(slot.get().is_none(), "a failed issuance serves nothing");
+    // Clear the blocker: the next attempt, after the 60 s back-off, writes the cache.
+    std::fs::remove_dir(&blocker).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(150);
+    while status.cache_error() || slot.get().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no successful cache write within 150 s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    task.abort();
+    assert!(load_cached(&o).is_some(), "the cache holds the certificate");
+    let line = status.render(unix_now());
+    assert!(line.contains("cert_failures=0 "), "{line}");
 }
 
 /// Request format checks; no Pebble needed.
