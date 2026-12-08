@@ -86,7 +86,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-// 参数打包重构留待下一版（上线前不改接口）。
+// 参数打包重构留待下一版（上线前不改接口），下一版待办 RNV-03。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_treasury_v3_scan(
     rpc: Rpc,
