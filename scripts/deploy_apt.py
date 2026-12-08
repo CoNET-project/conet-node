@@ -56,6 +56,7 @@ CERTBOT_TIMER = "certbot.timer"
 SNAP = "/usr/bin/snap"
 SNAP_SERVICE = "certbot.renew"
 SNAP_TIMER = "snap.certbot.renew.timer"
+SNAPD_UNITS = ("snapd.socket", "snapd.service")
 DPKG = "/usr/bin/dpkg-query"
 SS = "/usr/bin/ss"
 ENABLED_STATES = ("enabled", "enabled-runtime")
@@ -69,6 +70,14 @@ JOURNAL_STORAGE = Path("/var/log")
 JOURNAL_SMALL_BYTES = 20 * 1024 ** 3
 JOURNALD_MARKER = "# conet-node journald-limit (scripts/deploy_apt.py); remove with journald-limit --restore\n"
 SYSTEM_MAX_USE = re.compile(r"^\s*SystemMaxUse\s*=", re.MULTILINE)
+JOURNALCTL = "/usr/bin/journalctl"
+SIZE_SCALE = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4, "P": 1024 ** 5}
+SCAN_SKIP_DIRS = frozenset({"private"})
+SCAN_SKIP_FILES = frozenset({"shadow", "shadow-", "gshadow", "gshadow-"})
+SCAN_SKIP_KEYS = re.compile(r"ssh_host_.*_key")
+SCAN_MAX_BYTES = 4 * 1024 * 1024
+SCAN_FOLLOW_FILE_LINKS = True
+RETIREMENT_STEPS = ("certbot-retire", "journald-limit")
 
 
 class DeploymentError(Exception):
@@ -106,12 +115,19 @@ def timer_verdict(state):
     return "unknown"
 
 
+def snapd_reachable():
+    """snapd answers through its socket or its service; only systemctl is asked here."""
+    return any(probe(SYSTEMCTL, "is-active", unit)[1].strip() == "active" for unit in SNAPD_UNITS)
+
+
 def snap_service_state():
     if not Path(SNAP).exists():
         return None
     code, _ = probe(SNAP, "list", "certbot")
     if code == 1:
-        return None
+        if snapd_reachable():
+            return None
+        raise DeploymentError("snapd is not reachable; certbot snap state cannot be verified")
     if code != 0:
         raise DeploymentError("snap certbot state is unavailable")
     code, output = probe(SNAP, "services", SNAP_SERVICE)
@@ -131,17 +147,84 @@ def snap_verdict(state):
     return "unknown"
 
 
+def snap_timer_unclassified(snap, timer):
+    """With no certbot snap behind it, a present snap timer must be clean; anything else cannot be classified."""
+    return snap is None and timer_verdict(timer) not in ("absent", "clean")
+
+
+def require_snap_timer_retired(timer):
+    if timer_verdict(timer) not in ("absent", "clean"):
+        raise DeploymentError(f"{SNAP_TIMER} is still enabled or active after stop; operator review required")
+
+
+def require_snap_startup(expected):
+    """Read the snap service back after a restore and compare its startup with the record."""
+    state = snap_service_state()
+    if state is None or state["startup"] != expected:
+        found = "absent" if state is None else state["startup"]
+        raise DeploymentError(f"snap {SNAP_SERVICE} startup is {found} after restore; recorded {expected}")
+
+
+def enable_argv(unit, enabled):
+    """Replay the recorded enablement exactly: a runtime-only enablement stays runtime-only."""
+    if enabled == "enabled":
+        return (SYSTEMCTL, "enable", unit)
+    if enabled == "enabled-runtime":
+        return (SYSTEMCTL, "enable", "--runtime", unit)
+    return None
+
+
+def cron_tasks(text):
+    """Logical crontab lines as (first line number, text). Comments and blank lines are dropped; continuations joined."""
+    tasks, buffer, first = [], [], 0
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not buffer and (not line or line.startswith("#")):
+            continue
+        if not buffer:
+            first = number
+        if line.endswith("\\"):
+            buffer.append(line[:-1].rstrip())
+            continue
+        buffer.append(line)
+        tasks.append((first, " ".join(buffer)))
+        buffer = []
+    if buffer:
+        tasks.append((first, " ".join(buffer)))
+    return tasks
+
+
 def cron_state():
+    """Each certbot task line must carry the systemd guard on the same logical line. Only line numbers are kept."""
     if not CRON_CERTBOT.is_file():
         return {"present": False}
-    return {"present": True, "guarded": CRON_GUARD.search(CRON_CERTBOT.read_text()) is not None}
+    tasks = [(number, text) for number, text in cron_tasks(CRON_CERTBOT.read_text()) if "certbot" in text]
+    unguarded = [number for number, text in tasks if CRON_GUARD.search(re.sub(r"\s#.*$", "", text)) is None]
+    return {"present": True, "tasks": len(tasks), "unguarded_lines": unguarded}
+
+
+def scan_skipped(path):
+    """True for entries that are never opened: links leaving /etc, letsencrypt, private directories,
+    shadow and gshadow files, and SSH host keys."""
+    real = path.resolve()
+    try:
+        relative = real.relative_to(ETC.resolve())
+    except ValueError:
+        return True
+    if not relative.parts:
+        return True
+    names = {path.name, real.name}
+    if names & SCAN_SKIP_FILES or any(SCAN_SKIP_KEYS.fullmatch(name) for name in names):
+        return True
+    return relative.parts[0] == LETSENCRYPT.name or any(part in SCAN_SKIP_DIRS for part in relative.parts[:-1])
 
 
 def live_references():
-    """Names of /etc files that mention letsencrypt/live, outside /etc/letsencrypt; names only, never contents.
+    """Names of files under /etc that mention letsencrypt/live, outside /etc/letsencrypt. Names and counts only.
 
-    Key material and password databases are never opened: directories named private and the
-    shadow, gshadow and ssh host key files are skipped.
+    Every regular file under /etc is read up to SCAN_MAX_BYTES, with links followed only when their target is
+    inside /etc. Entries that scan_skipped() rejects are never opened. Contents are compared in memory and are
+    never printed or stored. Returns (hits, unreadable, scanned); unreadable includes files over the size cap.
     """
     hits, unreadable, scanned = [], [], 0
 
@@ -150,19 +233,22 @@ def live_references():
 
     for dirpath, dirnames, filenames in os.walk(ETC, onerror=on_error):
         here = Path(dirpath)
-        dirnames[:] = [name for name in dirnames if here / name != LETSENCRYPT and name != "private"]
+        dirnames[:] = [name for name in dirnames if here / name != LETSENCRYPT and name not in SCAN_SKIP_DIRS]
         for name in filenames:
             path = here / name
-            if name in ("shadow", "shadow-", "gshadow", "gshadow-") or (name.startswith("ssh_host_") and name.endswith("_key")):
-                continue
-            if path.is_symlink() or not path.is_file():
-                continue
-            scanned += 1
             try:
+                if scan_skipped(path) or not path.is_file():
+                    continue
+                if path.is_symlink() and not SCAN_FOLLOW_FILE_LINKS:
+                    continue
+                if path.stat().st_size > SCAN_MAX_BYTES:
+                    unreadable.append(str(path))
+                    continue
                 data = path.read_bytes()
-            except OSError:
+            except (OSError, RuntimeError):
                 unreadable.append(str(path))
                 continue
+            scanned += 1
             if LIVE_REFERENCE in data:
                 hits.append(str(path))
     return hits, unreadable, scanned
@@ -209,15 +295,21 @@ def certbot_survey():
     """Read-only survey. Raises DeploymentError when a precheck fails; changes nothing."""
     hits, unreadable, scanned = live_references()
     if unreadable:
-        raise DeploymentError(f"/etc scan is incomplete: {len(unreadable)} entries could not be read")
+        raise DeploymentError(
+            f"/etc scan is incomplete: {len(unreadable)} entries could not be read or exceed {SCAN_MAX_BYTES} bytes")
     if hits:
         raise DeploymentError("other configuration still references /etc/letsencrypt/live: " + ", ".join(sorted(hits)))
     require_web_listeners()
     cron = cron_state()
-    if cron["present"] and not cron["guarded"]:
-        raise DeploymentError(f"{CRON_CERTBOT} has no systemd guard; operator review required")
+    if cron["present"] and cron["unguarded_lines"]:
+        lines = ", ".join(str(number) for number in cron["unguarded_lines"])
+        raise DeploymentError(f"{CRON_CERTBOT} has certbot task line(s) without the systemd guard, at line(s) {lines}; "
+                              "operator review required")
     timer = unit_state(CERTBOT_TIMER)
     snap = snap_service_state()
+    snap_timer = unit_state(SNAP_TIMER)
+    if snap_timer_unclassified(snap, snap_timer):
+        raise DeploymentError(f"{SNAP_TIMER} is present but no certbot snap state exists; cannot be classified")
     verdicts = {CERTBOT_TIMER: timer_verdict(timer), SNAP_SERVICE: snap_verdict(snap)}
     unclear = sorted(name for name, verdict in verdicts.items() if verdict == "unknown")
     if unclear:
@@ -230,7 +322,7 @@ def certbot_survey():
         actions.append({"unit": SNAP_SERVICE, "before": snap,
                         "command": (SNAP, "stop", "--disable", SNAP_SERVICE)})
     return {"scanned": scanned, "cron": cron, "timer": timer, "snap": snap,
-            "snap_timer": unit_state(SNAP_TIMER), "actions": actions}
+            "snap_timer": snap_timer, "actions": actions}
 
 
 def describe_unit(state):
@@ -268,7 +360,8 @@ def certbot_retire(action):
     print(f"deb certbot package: {installed}", flush=True)
     cron = survey["cron"]
     print(f"{CRON_CERTBOT}: "
-          + ("present, systemd guard in place, left unchanged" if cron["present"] else "absent"), flush=True)
+          + ("present, every certbot task line carries the systemd guard, left unchanged" if cron["present"] else "absent"),
+          flush=True)
     for lineage in renewal_summary():
         hooks = " ".join(f"{kind}={count}" for kind, count in lineage["hooks"].items())
         print(f"renewal {lineage['lineage']}: authenticator={lineage['authenticator']} hooks {hooks}", flush=True)
@@ -288,15 +381,18 @@ def certbot_retire(action):
     for item in survey["actions"]:
         units.setdefault(item["unit"], {"unit": item["unit"], "before": item["before"]})
     record = {"schema": 1, "recorded_at": utc_now(),
-              "cron": "present, guard in place, left unchanged" if cron["present"] else "absent",
+              "cron": "present, every certbot task line guarded, left unchanged" if cron["present"] else "absent",
               "units": list(units.values())}
     write_receipt(CERTBOT_STATE, record)
     for item in survey["actions"]:
         run(*item["command"])
     after = certbot_survey()
+    record["after"] = {"timer": after["timer"], "snap": after["snap"], "snap_timer": after["snap_timer"]}
+    write_receipt(CERTBOT_STATE, record)
+    print(f"{SNAP_TIMER} after stop: {describe_unit(after['snap_timer'])}", flush=True)
     if after["actions"]:
         raise DeploymentError("residual certbot unit remains after stop; operator review required")
-    record["after"] = {"timer": after["timer"], "snap": after["snap"]}
+    require_snap_timer_retired(after["snap_timer"])
     record["finished_at"] = utc_now()
     write_receipt(CERTBOT_STATE, record)
     print(f"CERTBOT_RETIRE rc=0 state=retired actions={len(survey['actions'])}", flush=True)
@@ -313,15 +409,18 @@ def restore_certbot():
     for item in record["units"]:
         before = item["before"]
         if item["unit"] == CERTBOT_TIMER:
-            if before.get("enabled") in ENABLED_STATES:
-                run(SYSTEMCTL, "enable", CERTBOT_TIMER)
+            enable = enable_argv(CERTBOT_TIMER, before.get("enabled"))
+            if enable is not None:
+                run(*enable)
             if before.get("active") == "active":
                 run(SYSTEMCTL, "start", CERTBOT_TIMER)
         else:
-            if before.get("startup") == "enabled":
-                run(SNAP, "enable", SNAP_SERVICE)
-            if before.get("current") == "active":
+            startup = before.get("startup")
+            if startup == "enabled":
+                run(SNAP, "start", "--enable", SNAP_SERVICE)
+            elif before.get("current") == "active":
                 run(SNAP, "start", SNAP_SERVICE)
+            require_snap_startup(startup)
     record["restored_at"] = utc_now()
     write_receipt(CERTBOT_STATE, record)
     print(f"CERTBOT_RESTORE rc=0 state=restored units={len(record['units'])}", flush=True)
@@ -344,39 +443,95 @@ def journald_text(max_use):
     return f"{JOURNALD_MARKER}[Journal]\nSystemMaxUse={max_use}\nSystemKeepFree=1G\n"
 
 
+def journald_roots():
+    """Directories searched for an explicit SystemMaxUse; any of them can override the drop-in."""
+    return (JOURNALD_ETC, JOURNALD_RUN, JOURNALD_VENDOR)
+
+
+def parse_disk_usage(output):
+    match = re.search(r"take up ([0-9]+(?:\.[0-9]+)?)([KMGTP]?)B?\b", output)
+    if match is None:
+        raise DeploymentError("journal disk usage output is unreadable")
+    return int(float(match[1]) * SIZE_SCALE[match[2]])
+
+
+def journal_usage_bytes():
+    """Current journal disk use as journalctl reports it. Read-only."""
+    code, output = probe(JOURNALCTL, "--disk-usage")
+    if code != 0:
+        raise DeploymentError("journal disk usage is unavailable")
+    return parse_disk_usage(output)
+
+
+def size_bytes(text):
+    match = re.fullmatch(r"([0-9]+)([KMGTP]?)", text)
+    if match is None:
+        raise DeploymentError(f"unsupported size {text}")
+    return int(match[1]) * SIZE_SCALE[match[2]]
+
+
+def format_size(size):
+    for unit, scale in (("G", 1024 ** 3), ("M", 1024 ** 2), ("K", 1024)):
+        if size >= scale:
+            return f"{size / scale:.1f}{unit}"
+    return f"{size}B"
+
+
 def journald_survey():
     drop_in = journald_drop_in()
     max_use = journald_max_use(filesystem_bytes(JOURNAL_STORAGE))
     expected = journald_text(max_use)
     explicit = []
-    for root in (JOURNALD_ETC, JOURNALD_RUN, JOURNALD_VENDOR):
+    for root in journald_roots():
         candidates = [root / "journald.conf", *sorted((root / "journald.conf.d").glob("*.conf"))]
         for path in candidates:
             if path != drop_in and path.is_file() and SYSTEM_MAX_USE.search(path.read_text()):
                 explicit.append(str(path))
+    if drop_in.is_symlink() or (drop_in.exists() and not drop_in.is_file()):
+        raise DeploymentError(f"{drop_in} is not a regular file; operator review required")
+    written = None
     if drop_in.exists():
-        if drop_in.read_text() != expected:
+        text = drop_in.read_text()
+        if not text.startswith(JOURNALD_MARKER):
             raise DeploymentError(f"{drop_in} exists with other content; operator review required")
+        value = re.search(r"^SystemMaxUse=(\S+)$", text, re.MULTILINE)
+        written = value[1] if value else "unknown"
         state = "present"
     elif explicit:
         state = "explicit"
     else:
         state = "pending"
-    return {"drop_in": drop_in, "max_use": max_use, "text": expected, "explicit": explicit, "state": state}
+    survey = {"drop_in": drop_in, "max_use": max_use, "text": expected, "explicit": explicit,
+              "state": state, "written": written}
+    if state == "pending":
+        survey["usage"] = journal_usage_bytes()
+    return survey
 
 
 def journald_limit(action):
     if action == "restore":
         return restore_journald()
     survey = journald_survey()
-    if survey["state"] != "pending":
-        detail = f" explicit={','.join(survey['explicit'])}" if survey["explicit"] else ""
-        print(f"JOURNALD_LIMIT rc=0 state={survey['state']} changes=0{detail}", flush=True)
+    if survey["state"] == "present":
+        print(f"JOURNALD_LIMIT rc=0 state=present written={survey['written']} "
+              f"current_tier={survey['max_use']} changes=0", flush=True)
         return 0
+    if survey["state"] == "explicit":
+        print(f"JOURNALD_LIMIT rc=0 state=explicit changes=0 explicit={','.join(survey['explicit'])}", flush=True)
+        return 0
+    usage, cap = survey["usage"], size_bytes(survey["max_use"])
     if action == "check":
         print(f"JOURNALD_LIMIT dry-run state=pending max_use={survey['max_use']} "
-              f"would=write {survey['drop_in']} and restart systemd-journald", flush=True)
+              f"current_usage={format_size(usage)} would=write {survey['drop_in']} and restart systemd-journald",
+              flush=True)
+        if usage > cap:
+            print(f"JOURNALD_LIMIT WARNING: restarting journald with max_use={survey['max_use']} would trim archived "
+                  "journal logs (a vacuum); --apply refuses this host until the owner decides (E1)", flush=True)
         return 3
+    if usage > cap:
+        raise DeploymentError(
+            f"journal usage {format_size(usage)} exceeds the new cap {survey['max_use']}; restarting journald would "
+            "trim archived journal logs. Refused with no changes; trimming needs a separate owner decision (E1)")
     install_systemd_file(survey["drop_in"], survey["text"])
     run(SYSTEMCTL, "restart", "systemd-journald")
     print(f"JOURNALD_LIMIT rc=0 state=applied max_use={survey['max_use']}", flush=True)
@@ -394,6 +549,13 @@ def restore_journald():
     run(SYSTEMCTL, "restart", "systemd-journald")
     print("JOURNALD_RESTORE rc=0 state=removed", flush=True)
     return 0
+
+
+def failure_status(step, returncode):
+    """Exit status for a failed command. The retirement steps reserve 3 for 'changes pending' in dry-run mode."""
+    if step in RETIREMENT_STEPS:
+        return 1
+    return returncode if returncode > 0 else 1
 
 
 def run(*args, capture=False, quiet=False, timeout=None, cwd=None):
@@ -820,7 +982,7 @@ def main(argv=None):
                 operation(path, receipt)
     except subprocess.CalledProcessError as exc:
         print(f"{args.step}: {Path(exc.cmd[0]).name} rc={exc.returncode}", file=sys.stderr)
-        return exc.returncode if exc.returncode > 0 else 1
+        return failure_status(args.step, exc.returncode)
     except (DeploymentError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"{args.step}: {exc}", file=sys.stderr)
         return 1

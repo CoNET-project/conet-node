@@ -272,8 +272,10 @@ subcommand touches the certificate files, `/etc/letsencrypt`, the conet-node con
 units, and neither restarts conet-node.
 
 Both subcommands are dry runs unless `--apply` is given. `--check` (the default) prints the state
-and the planned changes and changes nothing. It exits 0 when nothing is left to do and 3 when a
-change is pending.
+and the planned changes and changes nothing to the host. A dry run may create the state directory
+`/var/lib/conet-node-deploy` and its lock file if they do not exist yet. `--restore` also writes:
+it replays the recorded state and then records `restored_at`. The exit status is 0 when nothing is
+left to do, 3 when a dry run found a pending change, and 1 for a refusal or a failed command.
 
 ```sh
 sudo python3 scripts/deploy_apt.py certbot-retire                # dry run (default)
@@ -287,11 +289,19 @@ sudo python3 scripts/deploy_apt.py journald-limit --restore
 `certbot-retire --apply` refuses before making any change when:
 
 - a file under `/etc` outside `/etc/letsencrypt` mentions `letsencrypt/live`, or a file in `/etc`
-  cannot be read (the scan prints file names only, never contents);
-- the listener on :443 is not exclusively `conet-node`, or any listener on :80 is not `conet-node`;
-- `/etc/cron.d/certbot` exists without the `! -d /run/systemd/system` guard. With the guard the
-  job is a no-op on systemd hosts; without it an operator must review the file;
-- a certbot unit is in a state the tool does not recognise (for example `static`).
+  cannot be read or is larger than 4 MiB (the scan prints file names only, never contents). The scan
+  reads regular files under `/etc`, following links only when their target is inside `/etc`. It never
+  opens `/etc/letsencrypt`, directories named `private`, `shadow`, `gshadow` or `ssh_host_*_key`. It
+  does not scan other trees such as `/usr/local/etc`, `/opt` or `/srv`;
+- the listener on :443 is not exclusively `conet-node`, any listener on :80 is not `conet-node`, or
+  a listener's owner cannot be identified;
+- a line in `/etc/cron.d/certbot` that runs `certbot` lacks the `! -d /run/systemd/system` guard on
+  the same logical line. Comments and blank lines are ignored, continuation lines are joined, and a
+  guard after a shell `#` does not count. The refusal names line numbers only, never the line text;
+  with the guard the job is a no-op on systemd hosts, and without it an operator must review the file;
+- a certbot unit is in a state the tool does not recognise (for example `static`); snapd cannot be
+  reached while the snap state is needed to tell "not installed" from "unknown"; or
+  `snap.certbot.renew.timer` is present while no certbot snap is installed.
 
 Actions, each recorded with its state before the change in
 `/var/lib/conet-node-deploy/certbot-retire.json` (root-only):
@@ -300,11 +310,20 @@ Actions, each recorded with its state before the change in
 - snap: `snap stop --disable certbot.renew` (the snap behaviour is not yet verified on a test host;
   apply it on a production host only after that run).
 
-The cron file is never modified. After the stop the tool checks again and fails if a residual unit
-remains. A second `--apply` on a retired host changes nothing. `--restore` re-enables and starts
-only what was enabled or active before the change, and records `restored_at`. Certbot, its
-`/etc/letsencrypt` lineages and their certificate files are kept, so the lineage stays usable if an
-operator needs it.
+The cron file is never modified. After the stop the tool checks again. It fails if a residual unit
+remains, or if `snap.certbot.renew.timer` is still enabled or active, and it records the re-check in
+`after` (including `snap_timer`) before failing. A second `--apply` on a retired host changes nothing.
+
+`--restore` replays only what the record holds, and records `restored_at`. A deb timer that was
+enabled comes back with `systemctl enable`, a runtime-only enablement with `systemctl enable
+--runtime`, and an active timer is started. For the snap service, a recorded `startup=enabled` is
+replayed as `snap start --enable certbot.renew`; otherwise a recorded active service is started with
+`snap start certbot.renew`. The tool then reads `snap services certbot.renew` back and fails unless
+the startup matches the record. The snap forms the tool issues are `snap list certbot`, `snap services
+certbot.renew`, `snap stop --disable certbot.renew`, `snap start --enable certbot.renew` and `snap
+start certbot.renew`. They are checked against a real snapd on a test host before a production run.
+Certbot, its `/etc/letsencrypt` lineages and their certificate files are kept, so the lineage stays
+usable if an operator needs it.
 
 `journald-limit --apply` writes `/etc/systemd/journald.conf.d/60-conet-node.conf` and restarts
 `systemd-journald`:
@@ -317,15 +336,25 @@ SystemKeepFree=1G
 ```
 
 It does nothing when `SystemMaxUse` is already set elsewhere (`journald.conf` or any drop-in under
-`/etc/systemd`, `/run/systemd` or `/usr/lib/systemd`), or when the drop-in already has the same
-content. A drop-in with other content is refused. The tool never vacuums journal files; a vacuum is
-a separate approved step. `journald-limit --restore` deletes only a drop-in that carries this
-tool's marker, then restarts journald. Each restart leaves a short gap in journal capture. If
-journald fails to restart, run `--restore` to remove the drop-in.
+`/etc/systemd`, `/run/systemd` or `/usr/lib/systemd`). A drop-in that this tool wrote is recognised
+by its marker line, not its exact text. A host whose disk tier changes later keeps the drop-in and
+the output reports the written and the current tier; the tool does not rewrite it. A drop-in without
+the marker is refused.
 
-Execution repository: to be settled under A8. The script must be kept apart from the product
-repository, and it reaches the host only as a pinned commit of the approved checkout (see
-"Taking over from a CoNET-SI (TS) node" above).
+Before it writes, `journald-limit` reads the current journal disk use with `journalctl --disk-usage`
+and prints it next to the proposed cap. Restarting journald with a cap below the current use makes
+journald trim its oldest archived journal logs at once. That is a vacuum, and the tool never runs
+`journalctl --vacuum-*`. So `--apply` refuses a host whose current use is larger than the new cap,
+with no change, and says that trimming needs a separate owner decision. This version has no option
+to override the refusal. `--check` shows the usage and the consequence.
+
+`journald-limit --restore` deletes only a drop-in that carries this tool's marker, and refuses a
+symlink, then restarts journald. Each restart leaves a short gap in journal capture. If journald
+fails to restart, run `--restore` to remove the drop-in.
+
+This script currently lives in the product repository under `scripts/`. Whether it moves to a
+separate script repository is not yet decided. Until then it reaches the host only as a pinned commit
+of the approved checkout (see "Taking over from a CoNET-SI (TS) node" above).
 
 ## Test-only inputs in release builds (S7)
 
