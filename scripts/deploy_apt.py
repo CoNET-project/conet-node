@@ -137,12 +137,14 @@ def snap_service_state():
     return {"service": SNAP_SERVICE, "startup": rows[-1][1], "current": rows[-1][2]}
 
 
-def snap_verdict(state):
+def snap_verdict(state, timer):
+    """Startup and the timer decide. The timer is the unit that runs renewals. 'current' is not used: the oneshot
+    service reads inactive while idle (observed on Ubuntu 26.04, test host .15)."""
     if state is None:
         return "absent"
-    if state["startup"] == "enabled" or state["current"] == "active":
+    if state["startup"] == "enabled" or timer_verdict(timer) == "residual":
         return "residual"
-    if state["startup"] == "disabled" and state["current"] == "inactive":
+    if state["startup"] == "disabled" and timer_verdict(timer) in ("absent", "clean"):
         return "clean"
     return "unknown"
 
@@ -157,12 +159,20 @@ def require_snap_timer_retired(timer):
         raise DeploymentError(f"{SNAP_TIMER} is still enabled or active after stop; operator review required")
 
 
-def require_snap_startup(expected):
-    """Read the snap service back after a restore and compare its startup with the record."""
+def unit_key(state):
+    return (state["present"], state.get("enabled"), state.get("active"))
+
+
+def require_snap_restored(startup, timer):
+    """After a snap restore, read back the snap startup and the snap timer (is-enabled and is-active).
+    All must match the record, or the restore is refused and restored_at is not written."""
     state = snap_service_state()
-    if state is None or state["startup"] != expected:
-        found = "absent" if state is None else state["startup"]
-        raise DeploymentError(f"snap {SNAP_SERVICE} startup is {found} after restore; recorded {expected}")
+    found = "absent" if state is None else state["startup"]
+    if found != startup:
+        raise DeploymentError(f"snap {SNAP_SERVICE} startup is {found} after restore; recorded {startup}")
+    now = unit_state(SNAP_TIMER)
+    if unit_key(now) != unit_key(timer):
+        raise DeploymentError(f"{SNAP_TIMER} is {describe_unit(now)} after restore; recorded {describe_unit(timer)}")
 
 
 def enable_argv(unit, enabled):
@@ -310,7 +320,7 @@ def certbot_survey():
     snap_timer = unit_state(SNAP_TIMER)
     if snap_timer_unclassified(snap, snap_timer):
         raise DeploymentError(f"{SNAP_TIMER} is present but no certbot snap state exists; cannot be classified")
-    verdicts = {CERTBOT_TIMER: timer_verdict(timer), SNAP_SERVICE: snap_verdict(snap)}
+    verdicts = {CERTBOT_TIMER: timer_verdict(timer), SNAP_SERVICE: snap_verdict(snap, snap_timer)}
     unclear = sorted(name for name, verdict in verdicts.items() if verdict == "unknown")
     if unclear:
         raise DeploymentError("unit state cannot be classified: " + ", ".join(unclear))
@@ -380,9 +390,11 @@ def certbot_retire(action):
     units = {} if previous is None else {item["unit"]: item for item in previous["units"]}
     for item in survey["actions"]:
         units.setdefault(item["unit"], {"unit": item["unit"], "before": item["before"]})
+    # The snap timer's before state is what restore replays; a record without it cannot restore the snap unit.
+    snap_timer_before = survey["snap_timer"] if previous is None else previous.get("snap_timer")
     record = {"schema": 1, "recorded_at": utc_now(),
               "cron": "present, every certbot task line guarded, left unchanged" if cron["present"] else "absent",
-              "units": list(units.values())}
+              "units": list(units.values()), "snap_timer": snap_timer_before}
     write_receipt(CERTBOT_STATE, record)
     for item in survey["actions"]:
         run(*item["command"])
@@ -390,9 +402,9 @@ def certbot_retire(action):
     record["after"] = {"timer": after["timer"], "snap": after["snap"], "snap_timer": after["snap_timer"]}
     write_receipt(CERTBOT_STATE, record)
     print(f"{SNAP_TIMER} after stop: {describe_unit(after['snap_timer'])}", flush=True)
+    require_snap_timer_retired(after["snap_timer"])
     if after["actions"]:
         raise DeploymentError("residual certbot unit remains after stop; operator review required")
-    require_snap_timer_retired(after["snap_timer"])
     record["finished_at"] = utc_now()
     write_receipt(CERTBOT_STATE, record)
     print(f"CERTBOT_RETIRE rc=0 state=retired actions={len(survey['actions'])}", flush=True)
@@ -406,6 +418,9 @@ def restore_certbot():
     if record.get("restored_at"):
         print("CERTBOT_RESTORE rc=0 state=already-restored", flush=True)
         return 0
+    snap_units = [item for item in record["units"] if item["unit"] == SNAP_SERVICE]
+    if snap_units and not isinstance(record.get("snap_timer"), dict):
+        raise DeploymentError("certbot-retire state has no recorded snap timer state; restore refused")
     for item in record["units"]:
         before = item["before"]
         if item["unit"] == CERTBOT_TIMER:
@@ -415,12 +430,13 @@ def restore_certbot():
             if before.get("active") == "active":
                 run(SYSTEMCTL, "start", CERTBOT_TIMER)
         else:
+            snap_timer = record["snap_timer"]
             startup = before.get("startup")
             if startup == "enabled":
                 run(SNAP, "start", "--enable", SNAP_SERVICE)
-            elif before.get("current") == "active":
+            elif snap_timer.get("active") == "active":
                 run(SNAP, "start", SNAP_SERVICE)
-            require_snap_startup(startup)
+            require_snap_restored(startup, snap_timer)
     record["restored_at"] = utc_now()
     write_receipt(CERTBOT_STATE, record)
     print(f"CERTBOT_RESTORE rc=0 state=restored units={len(record['units'])}", flush=True)

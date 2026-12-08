@@ -260,6 +260,7 @@ class FakeHost:
         self.snap_stop_ignored = False
         self.snap_enable_ignored = False
         self.snap_timer_stays = False
+        self.snap_timer_ignored = False
         self.watch = None
 
     @property
@@ -333,15 +334,26 @@ class FakeHost:
             form = tuple(args[1:])
             if form == ("stop", "--disable", deploy.SNAP_SERVICE):
                 if not self.snap_stop_ignored:
+                    # The oneshot service reads inactive when idle (observed on Ubuntu 26.04, test host .15).
                     self.snap.update(startup="disabled", current="inactive")
-                    if not self.snap_timer_stays:
+                    if not self.snap_timer_stays and self.units.get(deploy.SNAP_TIMER) is not None:
                         self.units[deploy.SNAP_TIMER] = dict(enabled="disabled", active="inactive")
             elif form == ("start", "--enable", deploy.SNAP_SERVICE):
                 if not self.snap_enable_ignored:
                     self.snap["startup"] = "enabled"
-                self.snap["current"] = "active"
+                    self.run_snap_timer(enable=True)
             elif form == ("start", deploy.SNAP_SERVICE):
-                self.snap["current"] = "active"
+                self.run_snap_timer(enable=False)
+
+    def run_snap_timer(self, enable):
+        """Follows the .15 observations: a plain start activates the timer and leaves its enablement as it is,
+        start --enable also enables it. An absent timer unit stays absent."""
+        state = self.units.get(deploy.SNAP_TIMER)
+        if state is None or self.snap_timer_ignored:
+            return
+        if enable:
+            state["enabled"] = "enabled"
+        state["active"] = "active"
 
 
 class CertbotRetire(unittest.TestCase):
@@ -570,17 +582,28 @@ class CertbotRetire(unittest.TestCase):
         self.assertEqual(record["after"]["snap_timer"]["enabled"], "enabled")
         self.assertNotIn("finished_at", record)
 
-    def test_snap_restore_starts_without_enable_when_startup_was_disabled(self):
-        host = self.host(snap={"startup": "disabled", "current": "active"})
+    def test_snap_restore_starts_timer_again_when_startup_disabled_and_timer_was_active(self):
+        host = self.host(snap={"startup": "disabled", "current": "inactive"},
+                         snap_timer={"enabled": "disabled", "active": "active"})
         deploy.certbot_retire("apply")
         self.assertEqual(deploy.certbot_retire("restore"), 0)
         self.assertEqual(host.changes[1:], [(deploy.SNAP, "start", deploy.SNAP_SERVICE)])
+        self.assertIn("restored_at", json.loads(self.state.read_text()))
 
     def test_snap_restore_readback_mismatch_refuses(self):
         host = self.host(snap=SNAP_ENABLED)
         deploy.certbot_retire("apply")
         host.snap_enable_ignored = True
         with self.assertRaisesRegex(deploy.DeploymentError, "startup is disabled after restore"):
+            deploy.certbot_retire("restore")
+        self.assertNotIn("restored_at", json.loads(self.state.read_text()))
+
+    def test_snap_restore_timer_readback_mismatch_refuses(self):
+        host = self.host(snap=SNAP_ENABLED, snap_timer=ENABLED_TIMER)
+        deploy.certbot_retire("apply")
+        host.snap_timer_ignored = True
+        with self.assertRaisesRegex(deploy.DeploymentError,
+                                    r"certbot\.renew\.timer is enabled=disabled active=inactive after restore"):
             deploy.certbot_retire("restore")
         self.assertNotIn("restored_at", json.loads(self.state.read_text()))
 

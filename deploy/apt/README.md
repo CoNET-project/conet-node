@@ -307,23 +307,32 @@ Actions, each recorded with its state before the change in
 `/var/lib/conet-node-deploy/certbot-retire.json` (root-only):
 
 - deb timer: `systemctl disable --now certbot.timer`;
-- snap: `snap stop --disable certbot.renew` (the snap behaviour is not yet verified on a test host;
-  apply it on a production host only after that run).
+- snap: `snap stop --disable certbot.renew` (observed on Ubuntu 26.04 test host .15 only, not verified
+  on 24.04; apply it on a production host only after an equivalent run).
 
 The cron file is never modified. After the stop the tool checks again. It fails if a residual unit
 remains, or if `snap.certbot.renew.timer` is still enabled or active, and it records the re-check in
 `after` (including `snap_timer`) before failing. A second `--apply` on a retired host changes nothing.
+An absent unit is reported by `systemctl is-enabled` with exit status 4 and `not-found`; the tool
+treats that as absent (observed on Ubuntu 26.04 test host .15; not verified on 24.04).
 
 `--restore` replays only what the record holds, and records `restored_at`. A deb timer that was
 enabled comes back with `systemctl enable`, a runtime-only enablement with `systemctl enable
---runtime`, and an active timer is started. For the snap service, a recorded `startup=enabled` is
-replayed as `snap start --enable certbot.renew`; otherwise a recorded active service is started with
-`snap start certbot.renew`. The tool then reads `snap services certbot.renew` back and fails unless
-the startup matches the record. The snap forms the tool issues are `snap list certbot`, `snap services
-certbot.renew`, `snap stop --disable certbot.renew`, `snap start --enable certbot.renew` and `snap
-start certbot.renew`. They are checked against a real snapd on a test host before a production run.
-Certbot, its `/etc/letsencrypt` lineages and their certificate files are kept, so the lineage stays
-usable if an operator needs it.
+--runtime`, and an active timer is started. For the snap service, the rule uses the state recorded
+before the change, not the service's `Current` field, because a oneshot service reads `inactive` while
+idle (observed on .15): a recorded `startup=enabled` is replayed as `snap start --enable
+certbot.renew`, which also enables and starts `snap.certbot.renew.timer`; otherwise, if the recorded
+`snap.certbot.renew.timer` was active, `snap start certbot.renew` starts the timer and leaves its
+enablement as it was; otherwise nothing is started. After a snap restore the tool reads back the
+startup of `certbot.renew` and the `is-enabled` and `is-active` state of `snap.certbot.renew.timer`.
+All three must match the record, or the restore fails and `restored_at` is not written. A recorded
+startup of `enabled` whose timer was not also enabled and active cannot match after `snap start
+--enable`, so such a host is refused for operator review rather than forced. A record that holds a
+snap unit but no recorded snap timer state is refused before any change. The snap forms the tool
+issues are `snap list certbot`, `snap services certbot.renew`, `snap stop --disable certbot.renew`,
+`snap start --enable certbot.renew` and `snap start certbot.renew`; they were run on .15 (Ubuntu 26.04)
+only. Certbot, its `/etc/letsencrypt` lineages and their certificate files are kept, so the lineage
+stays usable if an operator needs it.
 
 `journald-limit --apply` writes `/etc/systemd/journald.conf.d/60-conet-node.conf` and restarts
 `systemd-journald`:
@@ -342,11 +351,14 @@ the output reports the written and the current tier; the tool does not rewrite i
 the marker is refused.
 
 Before it writes, `journald-limit` reads the current journal disk use with `journalctl --disk-usage`
-and prints it next to the proposed cap. Restarting journald with a cap below the current use makes
-journald trim its oldest archived journal logs at once. That is a vacuum, and the tool never runs
-`journalctl --vacuum-*`. So `--apply` refuses a host whose current use is larger than the new cap,
-with no change, and says that trimming needs a separate owner decision. This version has no option
-to override the refusal. `--check` shows the usage and the consequence.
+and prints it next to the proposed cap. The tool does not itself run a vacuum command
+(`journalctl --vacuum-*`). But when the new cap is below the current use, journald deletes its oldest
+archived logs after it restarts (observed on Ubuntu 26.04 test host .15; not verified on 24.04).
+Writing the drop-in without a restart leaves the usage unchanged. So `--apply` refuses a host whose
+current use is larger than the new cap, with no change, and says that trimming needs a separate owner
+decision. This version has no option to override the refusal. `--check` shows the usage and the
+consequence. To verify a cap change, read `journalctl --disk-usage` and the list of archived journal
+files; do not rely on a `Vacuuming done` log line, which was absent after the restart on .15.
 
 `journald-limit --restore` deletes only a drop-in that carries this tool's marker, and refuses a
 symlink, then restarts journald. Each restart leaves a short gap in journal capture. If journald
