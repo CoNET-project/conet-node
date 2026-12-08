@@ -257,6 +257,7 @@ async fn follow_acme(
             Err(EventError::CertCacheStore(_)) => {
                 // The new certificate is already served from memory; only the cache copy is missing.
                 status.cache_write_failed();
+                status.forget_window();
                 warn!(
                     class = "cache_store",
                     cache_dir = %cache_dir,

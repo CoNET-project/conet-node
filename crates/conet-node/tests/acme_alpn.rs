@@ -813,6 +813,15 @@ async fn a_failed_cache_write_is_recorded_and_service_continues() {
         Some(node.serial_a.as_str())
     );
     assert!(!node.accept.is_finished(), "the accept task keeps running");
+    // /healthz must not report the window of the certificate before the failed write (J1263). The
+    // cache cannot give the dates of the new certificate, so the dates show as unknown.
+    let addr = health_addr(&node.ctx).await;
+    let f = healthz_until(addr, Duration::from_secs(30), |fields| {
+        fields.get("cert_not_after").map(String::as_str) == Some("unknown")
+    })
+    .await;
+    assert_eq!(f["cert_not_after"], "unknown", "the old window is still reported");
+    assert_eq!(f["cert_renew_at"], "unknown", "the old renewal date is still reported");
 }
 
 /// `/healthz` over HTTP, without Pebble: the existing fields are unchanged, and the certificate
