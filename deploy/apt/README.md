@@ -195,10 +195,10 @@ legacy files. The explicit legacy Redb tools retain their own recovery requireme
 
 ## Evidence log
 
-`conet-node.service` passes `--evidence-log /var/lib/conet-node/evidence/evidence.jsonl` (owner
-`conet-node`, mode 0640, capped at 64 MiB). The binary has the log off unless the flag is given; this
-unit turns it on for the pilot only, and the flag will be removed from the unit before the official
-release. One JSON line per event with a closed field set:
+The official package does not contain the delivery evidence log. The code is built only with the
+`test-fault` feature, for test suites. `conet-node.service` passes no evidence option, and a release
+binary has no such option, so passing one has no effect. Where the log is enabled (test-fault builds
+only), it writes one JSON line per event with a closed field set:
 UTC time, the node's public route key ID, role (`entry` or `mailbox`), event, and keccak256 hashes of
 the armors handled. It holds no wallet, user key ID, client address, armor text or stream key.
 

@@ -140,7 +140,7 @@ class Stage(unittest.TestCase):
         self.assertIn("conet-signer 61050", users)
         self.assertNotIn("--insecure", node + signer)
         self.assertNotIn("EnvironmentFile=-", node + signer)         # a missing env file must stop the start
-        self.assertIn("--evidence-log /var/lib/conet-node/evidence/evidence.jsonl", node)
+        self.assertNotIn("--evidence-log", node)                       # test-fault only; never in the unit
         self.assertIn("\nAssertPathExists=/var/lib/conet-signer/keystore.json", signer)
         self.assertNotIn("ConditionPathExists", signer)
         for word in ("systemctl", "enable", "restart ", "start ", "stop ", "reload"):

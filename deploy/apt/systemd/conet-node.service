@@ -17,7 +17,7 @@ TimeoutStartSec=180
 User=conet-node
 Group=conet-node
 SupplementaryGroups=conet-signer
-StateDirectory=conet-node conet-node/evidence
+StateDirectory=conet-node
 StateDirectoryMode=0750
 RuntimeDirectory=conet-node
 RuntimeDirectoryMode=0750
@@ -33,8 +33,7 @@ ExecStart=/usr/lib/conet-node/conet-node \
   --acme-cache /var/lib/conet-node/acme \
   --signer-socket /run/conet-signer/signer.sock \
   --ts-mailbox-dir /run/conet-node/ts-mailbox \
-  --health-listen 127.0.0.1:9180 \
-  --evidence-log /var/lib/conet-node/evidence/evidence.jsonl
+  --health-listen 127.0.0.1:9180
 Restart=always
 RestartSec=10
 LimitCORE=0

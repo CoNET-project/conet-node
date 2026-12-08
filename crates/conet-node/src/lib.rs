@@ -11,6 +11,7 @@ pub mod commands;
 pub mod deliver;
 pub mod egress;
 pub mod epoch;
+#[cfg(feature = "test-fault")]
 pub mod evidence;
 pub mod exit;
 pub mod http;

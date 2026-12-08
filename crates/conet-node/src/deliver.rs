@@ -294,6 +294,7 @@ async fn send_slot(
                     },
                 )
                 .await;
+            #[cfg(feature = "test-fault")]
             if let Some(ev) = &ctx.evidence {
                 ev.store(None, armor, report);
             }

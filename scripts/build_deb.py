@@ -40,6 +40,7 @@ BINARIES = ("conet-node", "conet-signer")
 TEST_INPUT_MARKERS = (
     b"--insecure-dev-keys",
     b"--insecure-kek-file",
+    b"--evidence-log",
     b"--passwd-file",
     b"--proc-dir",
     b"--systemd-creds",
