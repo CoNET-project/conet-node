@@ -80,7 +80,9 @@ The certificate key is made on the node and stays in `--acme-cache` (mode 0600);
 only writes TXT records. Renewal starts 30 days before expiry. The daemon side checks requests
 with `acme_dns::verify_dns01_request` and must also confirm the wallet is the registered node
 for the key ID. Test: `tests/acme_dns01.rs` against Pebble (set `PEBBLE_BIN` and
-`PEBBLE_CHALLTESTSRV_BIN`; CI builds Pebble v2.10.1).
+`PEBBLE_CHALLTESTSRV_BIN`; CI builds Pebble v2.10.1). With `CI` set to any value, a missing
+`PEBBLE_BIN` or `PEBBLE_CHALLTESTSRV_BIN` makes `tests/acme_alpn.rs` and `tests/acme_dns01.rs`
+panic; without `CI` they are skipped locally.
 
 ## NodeRegistryV2 (node line v0.1.54, not deployed)
 

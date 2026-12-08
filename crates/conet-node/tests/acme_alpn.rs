@@ -1,7 +1,7 @@
 //! TLS-ALPN-01 issuance, renewal and hot replacement against Pebble. Pebble's validator connects
 //! to the node's own TLS port (`tlsPort`), the path Let's Encrypt takes, so the challenge runs
-//! through the production code. Needs `PEBBLE_BIN` and `PEBBLE_CHALLTESTSRV_BIN`; skipped without
-//! them (CI installs both).
+//! through the production code. Needs `PEBBLE_BIN` and `PEBBLE_CHALLTESTSRV_BIN`. Without `CI` they
+//! are skipped when unset; with `CI` set (to any value) the tests panic instead (CI installs both).
 #[allow(dead_code)]
 mod common;
 
@@ -16,6 +16,9 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls_acme::caches::DirCache;
 use rustls_acme::CertCache;
 use si_crypto::eth::EthKey;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -262,11 +265,116 @@ fn cert_failures(ctx: &NodeCtx) -> u32 {
         .expect("cert_failures in the status line")
 }
 
+/// Starts `serve_health` for `ctx` on loopback and returns its address.
+async fn health_addr(ctx: &Arc<NodeCtx>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(conet_node::server::serve_health(listener, ctx.clone()));
+    addr
+}
+
+/// `GET /healthz` over HTTP. Returns the body; the response must be 200.
+async fn healthz(addr: SocketAddr) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: node\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+        .await
+        .expect("/healthz answers within 5 s")
+        .unwrap();
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+    text.split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default()
+}
+
+/// The `key=value` fields of a `/healthz` body. The leading `ok <version>` has no `=` and is skipped.
+fn healthz_fields(body: &str) -> HashMap<String, String> {
+    body.split(' ')
+        .filter_map(|field| field.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Polls `/healthz` until `done` holds for its fields. Panics with the last body after `within`.
+async fn healthz_until(
+    addr: SocketAddr,
+    within: Duration,
+    done: impl Fn(&HashMap<String, String>) -> bool,
+) -> HashMap<String, String> {
+    let deadline = Instant::now() + within;
+    loop {
+        let body = healthz(addr).await;
+        let fields = healthz_fields(&body);
+        if done(&fields) {
+            return fields;
+        }
+        assert!(Instant::now() < deadline, "/healthz never matched: {body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The first handshake, retried until it succeeds: the listener may not have loaded its cache yet.
+/// The connection is returned open.
+async fn first_handshake(
+    port: u16,
+    domain: &str,
+    root: &[u8],
+    within: Duration,
+) -> (TlsStream<TcpStream>, Vec<u8>) {
+    let deadline = Instant::now() + within;
+    loop {
+        match tls_handshake(port, domain, root).await {
+            Ok(hs) => return hs,
+            Err(e) => assert!(
+                Instant::now() < deadline,
+                "no handshake within {within:?}: {e}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Expiry of a DER certificate, in Unix seconds.
+fn der_not_after(der: &[u8]) -> i64 {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).unwrap();
+    cert.validity().not_after.timestamp()
+}
+
+/// Path of the cached certificate file.
+fn cached_cert_path(cache: &Path) -> PathBuf {
+    std::fs::read_dir(cache)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("cached_cert_"))
+        })
+        .expect("a cached certificate file")
+}
+
+/// Sets a file back to `mode` when dropped, so a test leaves nothing read-only behind.
+struct RestoreMode {
+    path: PathBuf,
+    mode: u32,
+}
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
 /// A node whose cache holds a preseeded certificate, with Pebble running behind its TLS port.
 struct Node {
     _pebble: Pebble,
     _dir: tempfile::TempDir,
     accept: JoinHandle<std::io::Result<()>>,
+    ctx: Arc<NodeCtx>,
     port: u16,
     domain: String,
     cache: PathBuf,
@@ -275,8 +383,15 @@ struct Node {
 }
 
 /// `days`: how long the preseeded certificate is valid from now. `wrong_port`: Pebble validates
-/// against a port where nothing listens, instead of the node's own port.
-async fn preseeded_node(pebble_bin: &Path, chall_bin: &Path, days: i64, wrong_port: bool) -> Node {
+/// against a port where nothing listens, instead of the node's own port. `read_only_cache`: the
+/// cached certificate file is read-only before the node starts, so its renewal cannot be stored.
+async fn preseeded_node(
+    pebble_bin: &Path,
+    chall_bin: &Path,
+    days: i64,
+    wrong_port: bool,
+    read_only_cache: bool,
+) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let ca = write_pki(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -286,9 +401,13 @@ async fn preseeded_node(pebble_bin: &Path, chall_bin: &Path, days: i64, wrong_po
     let (ctx, domain) = node_ctx();
     let cache = dir.path().join("cache");
     let preseeded = preseed(&cache, &domain, &pebble.directory, days).await;
+    if read_only_cache {
+        let file = cached_cert_path(&cache);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
     let accept = serve(
         listener,
-        ctx,
+        ctx.clone(),
         acme_source(&domain, &cache, &pebble.directory, &ca),
     );
     // Before renewal the preseeded root issued the leaf; after it, Pebble's root does.
@@ -303,6 +422,7 @@ async fn preseeded_node(pebble_bin: &Path, chall_bin: &Path, days: i64, wrong_po
         cache,
         root,
         serial_a: preseeded.serial,
+        ctx,
     }
 }
 
@@ -344,11 +464,10 @@ async fn renewal_replaces_the_certificate_and_open_connections_keep_working() {
         eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
         return;
     };
-    let node = preseeded_node(&pebble_bin, &chall_bin, 25, false).await;
+    let node = preseeded_node(&pebble_bin, &chall_bin, 25, false, false).await;
     // Handshake #1 gets the preseeded certificate. C0 stays open across the replacement.
-    let (mut c0, leaf) = tls_handshake(node.port, &node.domain, &node.root)
-        .await
-        .unwrap();
+    let (mut c0, leaf) =
+        first_handshake(node.port, &node.domain, &node.root, Duration::from_secs(30)).await;
     assert_eq!(
         der_serial(&leaf),
         node.serial_a,
@@ -398,6 +517,22 @@ async fn renewal_replaces_the_certificate_and_open_connections_keep_working() {
         !node.accept.is_finished(),
         "the accept task was not rebuilt"
     );
+
+    // /healthz, over HTTP, reports the renewal: the expiry of the new certificate as the handshake
+    // shows it, renewal ok, no failures, and a last success.
+    let addr = health_addr(&node.ctx).await;
+    let (_, leaf_b) = tls_handshake(node.port, &node.domain, &node.root)
+        .await
+        .unwrap();
+    assert_eq!(der_serial(&leaf_b), serial_b);
+    let want = iso_utc(der_not_after(&leaf_b));
+    let f = healthz_until(addr, Duration::from_secs(30), |fields| {
+        fields.get("cert_not_after") == Some(&want)
+    })
+    .await;
+    assert_eq!(f["cert_renew"], "ok");
+    assert_eq!(f["cert_failures"], "0");
+    assert_ne!(f["cert_last_ok"], "never");
 }
 
 /// Negative control N1: a certificate that is not yet due for renewal (valid for 100 days) must
@@ -408,10 +543,9 @@ async fn negative_n1_a_certificate_not_yet_due_is_not_replaced() {
         eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
         return;
     };
-    let node = preseeded_node(&pebble_bin, &chall_bin, 100, false).await;
-    let (_c, leaf) = tls_handshake(node.port, &node.domain, &node.root)
-        .await
-        .unwrap();
+    let node = preseeded_node(&pebble_bin, &chall_bin, 100, false, false).await;
+    let (_c, leaf) =
+        first_handshake(node.port, &node.domain, &node.root, Duration::from_secs(30)).await;
     assert_eq!(der_serial(&leaf), node.serial_a);
     let outcome = new_serial_within(
         node.port,
@@ -435,10 +569,9 @@ async fn negative_n2_a_wrong_validation_port_leaves_the_certificate_in_place() {
         eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
         return;
     };
-    let node = preseeded_node(&pebble_bin, &chall_bin, 25, true).await;
-    let (_c, leaf) = tls_handshake(node.port, &node.domain, &node.root)
-        .await
-        .unwrap();
+    let node = preseeded_node(&pebble_bin, &chall_bin, 25, true, false).await;
+    let (_c, leaf) =
+        first_handshake(node.port, &node.domain, &node.root, Duration::from_secs(30)).await;
     assert_eq!(der_serial(&leaf), node.serial_a);
     let outcome = new_serial_within(
         node.port,
@@ -478,6 +611,7 @@ async fn a_failed_renewal_keeps_serving_and_recovers_when_the_directory_returns(
         ctx.clone(),
         acme_source(&domain, &cache, &directory, &ca),
     );
+    let addr = health_addr(&ctx).await;
 
     // The outage: renewal fails, and the node keeps serving the preseeded certificate.
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -497,6 +631,10 @@ async fn a_failed_renewal_keeps_serving_and_recovers_when_the_directory_returns(
         "during the outage the node serves the cached certificate"
     );
     assert!(!accept.is_finished(), "the accept task is still running");
+    // /healthz during the outage: renewal is retrying, and the last error is a closed class.
+    let f = healthz_fields(&healthz(addr).await);
+    assert_eq!(f["cert_renew"], "retrying");
+    assert_eq!(f["cert_last_error"], "acme_error");
 
     // The directory comes back. The next retry (1, 2, 4 ... s apart) gets the new certificate.
     let pebble = start_on(dir.path(), &pebble_bin, &chall_bin, acme_port, port).await;
@@ -522,6 +660,10 @@ async fn a_failed_renewal_keeps_serving_and_recovers_when_the_directory_returns(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     wait_for_cached_serial(&cache, &after, Duration::from_secs(30)).await;
+    // After the recovery the last error is cleared.
+    let f = healthz_fields(&healthz(addr).await);
+    assert_eq!(f["cert_last_error"], "none");
+    assert_eq!(f["cert_failures"], "0");
 }
 
 /// Reads until the peer closes the connection (or errors).
@@ -619,10 +761,94 @@ async fn a_silent_challenge_connection_is_closed_by_the_handshake_timeout() {
     let _ = release_tx.send(true);
     wait_for_cache(&cache, Duration::from_secs(90)).await;
     // 4. The silent connection is closed by the handshake timeout (10 s), not held open.
-    tokio::time::timeout(Duration::from_secs(30), drain_to_eof(&mut silent))
+    tokio::time::timeout(Duration::from_secs(15), drain_to_eof(&mut silent))
         .await
-        .expect("the silent challenge connection was closed within 30 s");
+        .expect("the silent challenge connection was closed within 15 s");
     // 5. The node serves a normal client again.
     let root = root_pem(&pebble).await;
     let _ = served_serial(port, &domain, &root, Duration::from_secs(10)).await;
+}
+
+/// Cache write failure: the renewal succeeds in memory, its cache write fails because the cached
+/// certificate file is read-only, and the node keeps serving the new certificate. The failure is
+/// recorded in the status (`cache_error`); `/healthz` does not show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_cache_write_is_recorded_and_service_continues() {
+    let Some((pebble_bin, chall_bin)) = bins() else {
+        eprintln!("skipped: PEBBLE_BIN / PEBBLE_CHALLTESTSRV_BIN not set");
+        return;
+    };
+    // Read-only before the node starts, so the write of the renewed certificate fails. A read-only
+    // directory alone would not do it: an existing file can still be rewritten.
+    let node = preseeded_node(&pebble_bin, &chall_bin, 25, false, true).await;
+    let _restore = RestoreMode {
+        path: cached_cert_path(&node.cache),
+        mode: 0o644,
+    };
+    let serial_b = new_serial_within(
+        node.port,
+        &node.domain,
+        &node.root,
+        &node.serial_a,
+        Duration::from_secs(90),
+    )
+    .await
+    .expect("the renewed certificate is served although the cache write fails");
+    // The service is not interrupted: a new handshake gets the renewed certificate.
+    let (_c, leaf) = tls_handshake(node.port, &node.domain, &node.root)
+        .await
+        .unwrap();
+    assert_eq!(der_serial(&leaf), serial_b);
+    // The failed write is recorded; the cache file still holds the certificate from before.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !node.ctx.cert_status.cache_error() {
+        assert!(
+            Instant::now() < deadline,
+            "the failed cache write was not recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        cached_serial(&node.cache).as_deref(),
+        Some(node.serial_a.as_str())
+    );
+    assert!(!node.accept.is_finished(), "the accept task keeps running");
+}
+
+/// `/healthz` over HTTP, without Pebble: the existing fields are unchanged, and the certificate
+/// fields follow them on the same line.
+#[tokio::test(flavor = "multi_thread")]
+async fn healthz_over_http_keeps_the_old_fields_and_adds_the_certificate_fields() {
+    let (ctx, _domain) = node_ctx();
+    let status = &ctx.cert_status;
+    let day = conet_node::cert_status::DAY;
+    let now = unix_now();
+    status.set_mode(conet_node::cert_status::Mode::Alpn);
+    status.set_window(now + 60 * day, now + 30 * day);
+    status.renewed(now);
+    let body = healthz(health_addr(&ctx).await).await;
+    assert!(body.starts_with("ok "), "{body}");
+    let f = healthz_fields(&body);
+    for key in [
+        "nodes",
+        "listens",
+        "mailbox_damaged",
+        "mailbox_read_errors",
+        "cert",
+        "cert_not_after",
+        "cert_days_left",
+        "cert_renew_at",
+        "cert_renew",
+        "cert_failures",
+        "cert_last_ok",
+        "cert_last_error",
+        "cert_alert",
+        "acme_task",
+    ] {
+        assert!(f.contains_key(key), "{key} is missing: {body}");
+    }
+    assert_eq!(f["cert"], "alpn");
+    assert_eq!(f["cert_renew"], "ok");
+    assert_eq!(f["cert_failures"], "0");
+    assert_eq!(f["acme_task"], "running");
 }

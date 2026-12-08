@@ -75,6 +75,8 @@ struct State {
     failures: u32,
     last_error: Option<FailureClass>,
     task_stopped: bool,
+    /// The last certificate cache write failed; the next successful write clears it.
+    cache_error: bool,
     last_escalation: Option<i64>,
 }
 
@@ -183,6 +185,21 @@ impl CertStatus {
     /// The ACME task ended and will not run again until the process restarts.
     pub fn task_stopped(&self) {
         self.lock().task_stopped = true;
+    }
+
+    /// A certificate could not be written to the cache. The certificate in memory is unaffected.
+    pub fn cache_write_failed(&self) {
+        self.lock().cache_error = true;
+    }
+
+    /// The cache accepted a write again.
+    pub fn cache_write_succeeded(&self) {
+        self.lock().cache_error = false;
+    }
+
+    /// Whether the last cache write failed. `/healthz` does not show it.
+    pub fn cache_error(&self) -> bool {
+        self.lock().cache_error
     }
 
     /// Days left (rounded down, may be negative); `None` when the expiry is unknown.
@@ -372,6 +389,22 @@ mod tests {
         let s = CertStatus::default();
         s.task_stopped();
         assert!(s.render(NOW).ends_with("acme_task=stopped"));
+    }
+
+    #[test]
+    fn cache_error_is_set_by_a_failed_write_and_cleared_by_the_next_success() {
+        let s = CertStatus::default();
+        s.set_mode(Mode::Alpn);
+        s.set_window(NOW + 60 * DAY, NOW + 30 * DAY);
+        assert!(!s.cache_error());
+        s.cache_write_failed();
+        assert!(s.cache_error());
+        // Not a new key on /healthz, and not a new alert value.
+        let line = s.render(NOW);
+        assert!(!line.contains("cache"), "{line}");
+        assert!(line.contains("cert_alert=none"), "{line}");
+        s.cache_write_succeeded();
+        assert!(!s.cache_error());
     }
 
     #[test]

@@ -8,12 +8,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// A port free on both loopback addresses, so that a listener of another process on `::1` cannot
+/// answer for the node. A host without IPv6 loopback fails the `::1` bind with another error, which
+/// counts as free.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        match std::net::TcpListener::bind(("::1", port)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            _ => return port,
+        }
+    }
 }
 
 struct Node {
@@ -67,23 +76,25 @@ impl Node {
     }
 }
 
+/// Whether the node's listener on `127.0.0.1:port` accepts a connection. Only the address the node
+/// is told to bind is probed.
 fn reachable(port: u16) -> bool {
-    ["127.0.0.1", "::1"].iter().any(|h| {
-        let addr = format!("[{h}]:{port}").replace("[127.0.0.1]", "127.0.0.1");
-        addr.parse::<std::net::SocketAddr>()
-            .ok()
-            .is_some_and(|a| TcpStream::connect_timeout(&a, Duration::from_millis(200)).is_ok())
-    })
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
-fn wait_reachable(child: &mut Child, port: u16) -> bool {
+/// Waits until the child has sent `READY=1` on its notify socket (the node does this after both
+/// listeners are bound) and the listener accepts a connection. False if the child exits first, or
+/// if nothing arrives within 30 s.
+fn wait_ready(child: &mut Child, notify: &UnixDatagram, port: u16) -> bool {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
         if child.try_wait().unwrap().is_some() {
             return false;
         }
-        if reachable(port) {
-            return true;
+        let mut message = [0u8; 64];
+        if let Ok(n) = notify.recv(&mut message) {
+            return &message[..n] == b"READY=1" && reachable(port);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -96,9 +107,14 @@ fn stop(mut child: Child) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Starts the node with `--mailbox-db db`. Returns (it listened, it exited by itself with success, log).
+/// Starts the node with `--mailbox-db db`. Returns (it is up, it exited by itself with success, log).
+/// Up means the node itself sent `READY=1` on its notify socket after binding its listeners, and the
+/// HTTP address accepts a connection.
 fn start_node(n: &Node, db: &Path) -> (bool, Option<bool>, String) {
     let (http, health) = (free_port(), free_port());
+    let notify_path = n.p(&format!("notify-{http}"));
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    notify.set_nonblocking(true).unwrap();
     let mut child = n
         .command(
             &[
@@ -109,10 +125,17 @@ fn start_node(n: &Node, db: &Path) -> (bool, Option<bool>, String) {
             ],
             health,
         )
+        .env("NOTIFY_SOCKET", &notify_path)
         .spawn()
         .unwrap();
-    let up = wait_reachable(&mut child, http);
+    let up = wait_ready(&mut child, &notify, http);
     let exited = child.try_wait().unwrap().map(|s| s.success());
+    if up {
+        eprintln!(
+            "DIAG: READY=1 received from pid {}; child exited={exited:?}",
+            child.id()
+        );
+    }
     let log = stop(child);
     (up, exited, log)
 }

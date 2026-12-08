@@ -418,9 +418,15 @@ pub async fn run_with_status(
                 slot.set(c.key);
                 backoff = Duration::from_secs(60);
             }
-            Err(e) => {
+            Err(_) => {
+                // The error text is not logged: it can carry URLs. The class is the closed set.
                 let n = status.failed(FailureClass::AcmeError);
-                warn!(%e, consecutive_failures = n, retry_in = backoff.as_secs(), "acme dns-01");
+                warn!(
+                    class = FailureClass::AcmeError.as_str(),
+                    consecutive_failures = n,
+                    retry_in = backoff.as_secs(),
+                    "acme dns-01: order failed"
+                );
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(6 * 3600));
             }
@@ -436,6 +442,20 @@ pub fn daemon_for(ctx: &NodeCtx, url: &str) -> DnsDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The directory URLs must stay the ones rustls-acme uses, so that the cache file names (which
+    /// hash the URL) do not change on upgrade. A change would re-issue on every node.
+    #[test]
+    fn directory_urls_match_rustls_acme() {
+        assert_eq!(
+            LETS_ENCRYPT,
+            rustls_acme::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
+        );
+        assert_eq!(
+            LETS_ENCRYPT_STAGING,
+            rustls_acme::acme::LETS_ENCRYPT_STAGING_DIRECTORY
+        );
+    }
 
     #[test]
     fn mode_follows_the_port() {

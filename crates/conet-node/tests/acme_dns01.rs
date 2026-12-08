@@ -1,7 +1,7 @@
 //! DNS-01 issuance against Pebble (Let's Encrypt's test CA) and pebble-challtestsrv (its mock
 //! DNS), with a mock DNS daemon that checks the node's signed requests. No real DNS and no real
-//! CA are touched. Needs `PEBBLE_BIN` and `PEBBLE_CHALLTESTSRV_BIN`; skipped without them
-//! (CI installs both).
+//! CA are touched. Needs `PEBBLE_BIN` and `PEBBLE_CHALLTESTSRV_BIN`. Without `CI` they are skipped
+//! when unset; with `CI` set (to any value) the tests panic instead (CI installs both).
 #[allow(dead_code)]
 mod common;
 
@@ -9,6 +9,7 @@ use common::pebble::{bins, client, start, Pebble};
 use conet_node::acme_dns::{
     self, issue, load_cached, verify_dns01_request, CertSlot, Dns01Opts, DnsDaemon,
 };
+use conet_node::cert_status::{iso_utc, unix_now, CertStatus};
 use serde_json::Value;
 use si_crypto::eth::EthKey;
 use std::path::PathBuf;
@@ -126,6 +127,16 @@ fn opts(p: &Pebble, cache: PathBuf, daemon: &str) -> Dns01Opts {
     o
 }
 
+/// Renewal failures counted so far, from the status line.
+fn failures(status: &CertStatus) -> u32 {
+    status
+        .render(unix_now())
+        .split(' ')
+        .find_map(|kv| kv.strip_prefix("cert_failures="))
+        .and_then(|v| v.parse().ok())
+        .expect("cert_failures in the status line")
+}
+
 /// Handshake against the served certificate, trusting Pebble's issuing root, by node name.
 async fn handshake(slot: Arc<CertSlot>, root_pem: &[u8]) {
     use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
@@ -165,10 +176,12 @@ async fn dns01_issues_through_the_daemon_and_renews_from_cache() {
 
     // run(): no cache, so it issues and fills the slot.
     let slot = Arc::new(CertSlot::default());
-    let task = tokio::spawn(acme_dns::run(
+    let status = Arc::new(CertStatus::default());
+    let task = tokio::spawn(acme_dns::run_with_status(
         o.clone(),
         DnsDaemon::new(&url, KEY_ID, &node.address(), node.clone()),
         slot.clone(),
+        status.clone(),
     ));
     for _ in 0..600 {
         if slot.get().is_some() {
@@ -180,6 +193,14 @@ async fn dns01_issues_through_the_daemon_and_renews_from_cache() {
     assert!(slot.get().is_some(), "certificate issued within 60 s");
     // one set and one delete, each signed and accepted
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    // The status shows the expiry of the certificate the cache holds, and no failures.
+    let issued = load_cached(&o).expect("cached certificate for the node name");
+    let line = status.render(unix_now());
+    assert!(
+        line.contains(&format!("cert_not_after={}", iso_utc(issued.not_after))),
+        "{line}"
+    );
+    assert!(line.contains("cert_failures=0 "), "{line}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -245,6 +266,29 @@ async fn daemon_refuses_another_wallet_and_issuance_fails() {
     assert!(err.contains("dns daemon"), "{err}");
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
     assert!(load_cached(&o).is_none());
+
+    // The same refusal through the status path: the failure is counted, and no certificate is kept.
+    let status = Arc::new(CertStatus::default());
+    let slot = Arc::new(CertSlot::default());
+    let task = tokio::spawn(acme_dns::run_with_status(
+        o.clone(),
+        DnsDaemon::new(&url, KEY_ID, &impostor.address(), impostor.clone()),
+        slot.clone(),
+        status.clone(),
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while failures(&status) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no failure counted within 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    task.abort();
+    let line = status.render(unix_now());
+    assert!(line.contains("cert_last_error=acme_error"), "{line}");
+    assert!(slot.get().is_none(), "no certificate is kept");
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 
 /// Request format checks; no Pebble needed.

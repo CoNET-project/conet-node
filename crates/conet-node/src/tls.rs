@@ -190,6 +190,7 @@ pub fn prepare_tls_with(
                 DirCache::new(cache),
                 names,
                 directory_url,
+                log_cache.clone(),
                 status.clone(),
             );
             supervise("acme-tls-alpn01", tokio::spawn(observer), status.clone());
@@ -227,6 +228,7 @@ async fn follow_acme(
     cache: DirCache<PathBuf>,
     names: Vec<String>,
     directory_url: String,
+    cache_dir: String,
     status: Arc<CertStatus>,
 ) {
     while let Some(ev) = state.next().await {
@@ -240,6 +242,7 @@ async fn follow_acme(
                 info!("acme: new certificate issued");
             }
             Ok(EventOk::CertCacheStore) => {
+                status.cache_write_succeeded();
                 read_back(&cache, &names, &directory_url, &status, "stored").await;
             }
             Ok(EventOk::AccountCacheStore) => debug!("acme: account cached"),
@@ -251,13 +254,22 @@ async fn follow_acme(
                     "acme: issued certificate unreadable"
                 );
             }
-            Err(
-                EventError::CertCacheLoad(_)
-                | EventError::CertCacheStore(_)
-                | EventError::CachedCertParse(_),
-            ) => {
+            Err(EventError::CertCacheStore(_)) => {
+                // The new certificate is already served from memory; only the cache copy is missing.
+                status.cache_write_failed();
+                warn!(
+                    class = "cache_store",
+                    cache_dir = %cache_dir,
+                    "acme: certificate cache write failed; the new certificate is served from memory only"
+                );
+            }
+            Err(EventError::CertCacheLoad(_) | EventError::CachedCertParse(_)) => {
                 status.forget_window();
-                warn!("acme: certificate cache failed");
+                warn!(
+                    class = "cache_load",
+                    cache_dir = %cache_dir,
+                    "acme: certificate cache read failed"
+                );
             }
             Err(EventError::AccountCacheLoad(_) | EventError::AccountCacheStore(_)) => {
                 warn!("acme: account cache failed");
