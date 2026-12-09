@@ -48,6 +48,7 @@ TEST_INPUT_MARKERS = (
     b"--ts-home-base",
     b"--ts-root-home",
     b"--ts-unit-dirs",
+    b"injected read error",
 )
 PREVIOUS = "0.0.1+git20261126.ca64f794-1"
 

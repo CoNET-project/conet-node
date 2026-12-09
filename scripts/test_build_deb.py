@@ -58,9 +58,10 @@ class Binary(unittest.TestCase):
 
     def test_release_elf_must_exclude_local_identity_inputs(self):
         with tempfile.TemporaryDirectory() as t:
-            for flag in (
+            flags = (
                 b"--insecure-dev-keys",
                 b"--insecure-kek-file",
+                b"--evidence-log",
                 b"--passwd-file",
                 b"--proc-dir",
                 b"--systemd-creds",
@@ -68,7 +69,11 @@ class Binary(unittest.TestCase):
                 b"--ts-home-base",
                 b"--ts-root-home",
                 b"--ts-unit-dirs",
-            ):
+                b"injected read error",
+            )
+            # This list is literal, not a loop over the packager's markers, so every marker must be listed here.
+            self.assertEqual(sorted(flags), sorted(b.TEST_INPUT_MARKERS))
+            for flag in flags:
                 with self.subTest(flag=flag):
                     binary = Path(t, "binary")
                     binary.write_bytes(fake_elf() + flag)
@@ -153,6 +158,8 @@ class Stage(unittest.TestCase):
                 self.assertIn(stat.S_IMODE(os.stat(f).st_mode), (0o644, 0o755), f"file {f}")
             self.assertEqual(stat.S_IMODE(os.stat(tree / "DEBIAN/control").st_mode), 0o644)
             self.assertEqual(stat.S_IMODE(os.stat(tree / "DEBIAN/md5sums").st_mode), 0o644)
+            # The maintainer script must keep its execute bit; dpkg runs it from the package.
+            self.assertEqual(stat.S_IMODE(os.stat(tree / "DEBIAN/postinst").st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(os.stat(out / "BUILD-RECORD.txt").st_mode), 0o644)
 
     def test_units_users_and_maintainer_script_say_what_the_docs_promise(self):
