@@ -182,26 +182,6 @@ fn valueless_flag(args: &[String]) -> Option<&'static str> {
         })
 }
 
-/// ACME directory URL override (Pebble, tests only). Release builds never read it.
-#[cfg(feature = "test-fault")]
-fn acme_directory_override() -> Option<String> {
-    arg("--acme-directory")
-}
-#[cfg(not(feature = "test-fault"))]
-fn acme_directory_override() -> Option<String> {
-    None
-}
-
-/// Extra root for the ACME directory's HTTPS (Pebble, tests only). Release builds never read it.
-#[cfg(feature = "test-fault")]
-fn acme_directory_root_override() -> Option<std::path::PathBuf> {
-    arg("--acme-directory-root").map(std::path::PathBuf::from)
-}
-#[cfg(not(feature = "test-fault"))]
-fn acme_directory_root_override() -> Option<std::path::PathBuf> {
-    None
-}
-
 /// A flag whose value counts only when it is non-blank. Used for `--rpc` and `--api-base`, so a
 /// blank value is treated as absent by the route choice and by the Beamio push gate alike.
 fn setting(name: &str) -> Option<String> {
@@ -628,9 +608,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cache: cache()?,
                     contact: arg("--acme-contact").into_iter().collect(),
                     production: !staging,
-                    // Same overrides as DNS-01; release builds have none, so Let's Encrypt is used.
-                    directory: acme_directory_override(),
-                    directory_root: acme_directory_root_override(),
+                    // Test-fault builds only (Pebble directory and root).
+                    #[cfg(feature = "test-fault")]
+                    directory: arg("--acme-directory"),
+                    #[cfg(feature = "test-fault")]
+                    directory_root: arg("--acme-directory-root").map(Into::into),
                 },
                 AcmeMode::Dns01 => {
                     // The daemon derives the TXT name from the key ID, so no --tls-domain here.
@@ -645,16 +627,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or("--acme-dns-daemon <url> (DNS-01: the project's DNS daemon)")?;
                     let mut opts = Dns01Opts::new(domain, cache()?, daemon.clone());
                     opts.contact = arg("--acme-contact").into_iter().collect();
-                    opts.directory = acme_directory_override().unwrap_or_else(|| {
-                        if staging {
-                            acme_dns::LETS_ENCRYPT_STAGING.into()
-                        } else {
-                            acme_dns::LETS_ENCRYPT.into()
-                        }
-                    });
+                    opts.directory = if staging {
+                        acme_dns::LETS_ENCRYPT_STAGING.into()
+                    } else {
+                        acme_dns::LETS_ENCRYPT.into()
+                    };
+                    // Test-fault builds only (Pebble directory and root).
                     #[cfg(feature = "test-fault")]
                     {
-                        opts.directory_root = acme_directory_root_override();
+                        if let Some(url) = arg("--acme-directory") {
+                            opts.directory = url;
+                        }
+                        opts.directory_root = arg("--acme-directory-root").map(Into::into);
                     }
                     TlsSource::Dns01 {
                         daemon: acme_dns::daemon_for(&ctx, &daemon),

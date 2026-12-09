@@ -287,13 +287,13 @@ pub fn load_cached(opts: &Dns01Opts) -> Option<Issued> {
 }
 
 async fn account(opts: &Dns01Opts) -> Result<Account, String> {
+    let builder = Account::builder;
+    // Test-fault builds only: trust the test directory's root when one is given.
     #[cfg(feature = "test-fault")]
     let builder = || match &opts.directory_root {
         Some(root) => Account::builder_with_root(root),
-        None => Account::builder(),
+        None => builder(),
     };
-    #[cfg(not(feature = "test-fault"))]
-    let builder = Account::builder;
     let path = opts.cache.join("dns01-account.json");
     if let Ok(raw) = std::fs::read(&path) {
         let creds: AccountCredentials = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;

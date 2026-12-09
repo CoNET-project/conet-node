@@ -78,8 +78,26 @@ class Binary(unittest.TestCase):
                 with self.subTest(flag=flag):
                     binary = Path(t, "binary")
                     binary.write_bytes(fake_elf() + flag)
-                    with self.assertRaisesRegex(SystemExit, "test-only identity input"):
+                    with self.assertRaises(SystemExit) as refused:
                         b.check_binary(binary)
+                    self.assertIn(f"test-only identity input: {flag.decode()}", str(refused.exception))
+
+    def test_refusal_names_acme_directory_when_it_is_the_only_input(self):
+        with tempfile.TemporaryDirectory() as t:
+            binary = Path(t, "binary")
+            binary.write_bytes(fake_elf() + b"--acme-directory")
+            with self.assertRaises(SystemExit) as refused:
+                b.check_binary(binary)
+            self.assertIn("test-only identity input: --acme-directory", str(refused.exception))
+
+    def test_refusal_names_acme_directory_when_only_its_root_flag_is_present(self):
+        # The marker is a prefix of --acme-directory-root, so the refusal names --acme-directory.
+        with tempfile.TemporaryDirectory() as t:
+            binary = Path(t, "binary")
+            binary.write_bytes(fake_elf() + b"--acme-directory-root")
+            with self.assertRaises(SystemExit) as refused:
+                b.check_binary(binary)
+            self.assertIn("test-only identity input: --acme-directory", str(refused.exception))
 
 
 class Stage(unittest.TestCase):

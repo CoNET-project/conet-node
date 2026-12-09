@@ -142,8 +142,9 @@ def check_binary(path):
         raise SystemExit(f"{path}: not a 64-bit x86-64 ELF")
     if max_glibc(data) > MAX_GLIBC:
         raise SystemExit(f"{path}: needs glibc above {MAX_GLIBC}, the Depends floor")
-    if any(marker in data for marker in TEST_INPUT_MARKERS):
-        raise SystemExit(f"{path}: contains a test-only identity input")
+    hits = [marker.decode() for marker in TEST_INPUT_MARKERS if marker in data]
+    if hits:
+        raise SystemExit(f"{path}: contains a test-only identity input: {', '.join(hits)}")
     return hashlib.sha256(data).hexdigest(), len(data)
 
 

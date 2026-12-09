@@ -36,10 +36,11 @@ pub enum TlsSource {
         cache: PathBuf,
         contact: Vec<String>,
         production: bool,
-        /// ACME directory URL. None = Let's Encrypt (production or staging, by `production`).
-        /// Only test-fault builds set it; release builds always pass None.
+        /// ACME directory URL (test-fault builds only). Without it: Let's Encrypt, by `production`.
+        #[cfg(feature = "test-fault")]
         directory: Option<String>,
-        /// PEM file of the CA that signs the directory's HTTPS (test servers only).
+        /// PEM file of the CA that signs the directory's HTTPS (test-fault builds only).
+        #[cfg(feature = "test-fault")]
         directory_root: Option<PathBuf>,
     },
     /// DNS-01 through the project's DNS daemon; any port.
@@ -168,39 +169,32 @@ pub fn prepare_tls_with(
             cache,
             contact,
             production,
+            #[cfg(feature = "test-fault")]
             directory,
+            #[cfg(feature = "test-fault")]
             directory_root,
         } => {
             status.set_mode(Mode::Alpn);
+            let directory_url: String = if production {
+                crate::acme_dns::LETS_ENCRYPT.to_string()
+            } else {
+                crate::acme_dns::LETS_ENCRYPT_STAGING.to_string()
+            };
+            // Test-fault builds only: the Pebble directory replaces Let's Encrypt.
             #[cfg(feature = "test-fault")]
-            let directory_url: String = match directory {
-                Some(url) => url,
-                None if production => crate::acme_dns::LETS_ENCRYPT.to_string(),
-                None => crate::acme_dns::LETS_ENCRYPT_STAGING.to_string(),
-            };
-            // Release builds have no directory override; the field is always None there.
-            #[cfg(not(feature = "test-fault"))]
-            let directory_url: String = {
-                let _ = directory;
-                if production {
-                    crate::acme_dns::LETS_ENCRYPT.to_string()
-                } else {
-                    crate::acme_dns::LETS_ENCRYPT_STAGING.to_string()
-                }
-            };
+            let directory_url: String = directory.unwrap_or(directory_url);
             let log_class = directory_class(&directory_url);
             let log_cache = cache.display().to_string();
             let acme = AcmeConfig::new([domain.clone()])
                 .contact(contact.into_iter().map(|c| format!("mailto:{c}")))
                 .cache(DirCache::new(cache.clone()))
                 .directory(&directory_url);
+            // Test-fault builds only: trust the test directory's root.
             #[cfg(feature = "test-fault")]
             let acme = match &directory_root {
                 Some(root) => acme.client_tls_config(directory_client_config(root)?),
                 None => acme,
             };
-            #[cfg(not(feature = "test-fault"))]
-            let _ = directory_root;
             let state = acme.state();
             let challenge = state.challenge_rustls_config();
             let default = state.default_rustls_config();
