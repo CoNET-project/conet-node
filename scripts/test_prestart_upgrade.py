@@ -1,9 +1,11 @@
 """Offline unit tests for deploy/apt/scripts/conet-node-prestart-upgrade.
 
-Every apt-get, apt-cache, apt-mark, dpkg, dpkg-query, df, systemctl and id call goes to a stub that
-is first on PATH. Each stub records its arguments in a log and answers from a state directory, so
-no test touches the host. The source file, the cache directory and the thresholds come from the
-four settings the script reads for these tests; the packaged unit sets none of them.
+Each test runs a copy of the shipped script. The copy differs in two paths only: the APT source file
+and the cache directory point into a scratch directory, as the test-side copy in mailbox_startup.rs
+does for the maintainer script. The thresholds (500 MiB, /) and every other line are exactly as
+shipped. Every apt-get, apt-cache, apt-mark, dpkg, dpkg-query, df, systemctl and id call goes to a stub
+that is first on PATH. Each stub records its arguments in a log and answers from a state directory, so
+no test touches the host.
 """
 import os
 import subprocess
@@ -21,6 +23,8 @@ OLD = "0.0.1+git20261126.ca64f794-1"
 NEW = "0.0.1+git20261209013353.22bb275d-1"
 OLDER = "0.0.1+git20261101.aaaaaaaa-1"
 STUBS = ("dpkg-query", "dpkg", "apt-mark", "apt-get", "apt-cache", "df", "systemctl", "id")
+PROD_SOURCES = "SOURCES_FILE=/etc/apt/sources.list.d/conet-node.sources\n"
+PROD_CACHE = "CACHE_DIR=/var/cache/conet-node-prestart-upgrade\n"
 
 FAKE_PY = r'''
 import os
@@ -103,6 +107,9 @@ if tool == "apt-get":
         sys.exit(int(get("update_rc", "0")))
     if verb == "install":
         target = next((a.split("=", 1)[1] for a in args if a.startswith("conet-node=")), "")
+        if "--download-only" in args:
+            # A download fetches the archive only; the installed version does not change.
+            sys.exit(int(get("download_rc", "0")))
         rc = int(get("install_rc", "0"))
         if rc == 0 and target:
             put("installed", target)
@@ -133,6 +140,7 @@ class PrestartTest(unittest.TestCase):
         self.cache = self.root / "cache"
         self.sources = self.root / "conet-node.sources"
         self.sources.write_text("Types: deb\nURIs: https://example.invalid/apt\nSuites: stable\nComponents: main\n")
+        self.script = self.scratch_copy()
         fake = self.root / "fake.py"
         fake.write_text(FAKE_PY)
         for name in STUBS:
@@ -141,8 +149,19 @@ class PrestartTest(unittest.TestCase):
             stub.chmod(0o755)
         self.set_state(
             installed=OLD, candidate=NEW, pin="500", held="", audit="", free="5000",
-            update_rc="0", install_rc="0", daemon_reload_rc="0", policy_rc="0",
+            update_rc="0", download_rc="0", install_rc="0", daemon_reload_rc="0", policy_rc="0",
         )
+
+    def scratch_copy(self):
+        """The shipped script with only its APT source file and cache directory redirected."""
+        text = SCRIPT.read_text()
+        for old, new in ((PROD_SOURCES, f"SOURCES_FILE={self.sources}\n"), (PROD_CACHE, f"CACHE_DIR={self.cache}\n")):
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        path = self.root / "conet-node-prestart-upgrade"
+        path.write_text(text)
+        path.chmod(0o755)
+        return path
 
     def set_state(self, **values):
         for key, value in values.items():
@@ -158,13 +177,9 @@ class PrestartTest(unittest.TestCase):
             "FAKE_STATE": str(self.state),
             "FAKE_CALLS": str(self.calls),
             "FAKE_LIB": str(HERE),
-            "CONET_PRESTART_SOURCES_FILE": str(self.sources),
-            "CONET_PRESTART_CACHE_DIR": str(self.cache),
-            "CONET_PRESTART_MIN_FREE_MIB": "500",
-            "CONET_PRESTART_DISK_PATH": "/",
         }
         env.update(overrides)
-        result = subprocess.run(["/bin/bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(["/bin/bash", str(self.script)], env=env, capture_output=True, text=True, timeout=120)
         # Every exit path, success or fail-open, ends with the timing line.
         self.assertIn("elapsed_s=", result.stdout, result.stderr)
         return result
@@ -172,8 +187,16 @@ class PrestartTest(unittest.TestCase):
     def lines(self, tool):
         return [line for line in self.calls.read_text().splitlines() if line.split(" ", 1)[0] == tool]
 
+    def downloads(self):
+        return [line for line in self.lines("apt-get") if " install " in line and "--download-only" in line]
+
     def installs(self):
-        return [line for line in self.lines("apt-get") if " install " in line]
+        return [line for line in self.lines("apt-get") if " install " in line and "--download-only" not in line]
+
+    def apt_install_order(self):
+        """The apt-get install calls in the order they were made: 'download' or 'install'."""
+        return ["download" if "--download-only" in line else "install"
+                for line in self.lines("apt-get") if " install " in line]
 
     def reloads(self):
         return [line.split(" | ", 1)[0] for line in self.lines("systemctl")]
@@ -185,7 +208,7 @@ class UpToDate(PrestartTest):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("result=up-to-date", result.stdout)
-        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.apt_install_order(), [])
         self.assertEqual(self.reloads(), [])
 
     def test_no_candidate_counts_as_up_to_date(self):
@@ -193,23 +216,25 @@ class UpToDate(PrestartTest):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("result=up-to-date", result.stdout)
-        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.apt_install_order(), [])
 
 
 class Upgrade(PrestartTest):
-    def test_newer_candidate_is_installed_by_name_and_only_the_unit_files_are_reloaded(self):
+    def test_newer_candidate_is_downloaded_then_installed_by_name_and_only_the_unit_files_are_reloaded(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("result=upgraded", result.stdout)
-        installs = self.installs()
-        self.assertEqual(len(installs), 1, installs)
-        self.assertIn(f"conet-node={NEW}", installs[0])
-        self.assertIn("--only-upgrade", installs[0])
-        self.assertIn("-o Dpkg::Options::=--force-confdef", installs[0])
-        self.assertIn("-o Dpkg::Options::=--force-confold", installs[0])
-        self.assertIn("DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l", installs[0])
-        self.assertNotIn("--allow-downgrades", installs[0])
-        self.assertNotIn("allow-change-held-packages", installs[0])
+        self.assertEqual(self.apt_install_order(), ["download", "install"])
+        self.assertEqual(len(self.downloads()), 1, self.downloads())
+        self.assertEqual(len(self.installs()), 1, self.installs())
+        for line in self.downloads() + self.installs():
+            self.assertIn(f"conet-node={NEW}", line)
+            self.assertIn("--only-upgrade", line)
+            self.assertNotIn("--allow-downgrades", line)
+            self.assertNotIn("allow-change-held-packages", line)
+            self.assertIn("DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l", line)
+        self.assertIn("-o Dpkg::Options::=--force-confdef", self.installs()[0])
+        self.assertIn("-o Dpkg::Options::=--force-confold", self.installs()[0])
         # Only daemon-reload: no start, restart, enable or stop of any unit.
         self.assertEqual(self.reloads(), ["systemctl daemon-reload"])
         self.assertEqual(self.state_value("installed"), NEW)
@@ -227,6 +252,34 @@ class Upgrade(PrestartTest):
         self.assertTrue((self.cache / "archives" / "partial").is_dir())
 
 
+class DownloadFirst(PrestartTest):
+    def test_failed_download_never_reaches_the_install_step(self):
+        self.set_state(download_rc="100")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=download-failed", result.stdout)
+        self.assertIn("WARNING", result.stderr)
+        self.assertEqual(self.apt_install_order(), ["download"])
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.reloads(), [])
+        self.assertEqual(self.state_value("installed"), OLD)
+
+    def test_failed_download_of_a_downgrade_never_reaches_the_install_step(self):
+        self.set_state(download_rc="100", candidate=OLDER, pin="1001")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.apt_install_order(), ["download"])
+        self.assertIn("--allow-downgrades", self.downloads()[0])
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.reloads(), [])
+        self.assertEqual(self.state_value("installed"), OLD)
+
+    def test_download_runs_once_and_strictly_before_the_install(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.apt_install_order(), ["download", "install"])
+
+
 class Hold(PrestartTest):
     def test_held_package_is_skipped_before_any_apt_call(self):
         self.set_state(held="conet-node")
@@ -241,21 +294,21 @@ class Hold(PrestartTest):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reason=held", result.stdout)
-        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.apt_install_order(), [])
         self.assertEqual(self.reloads(), [])
         self.assertEqual(self.state_value("installed"), OLD)
 
 
 class Downgrade(PrestartTest):
-    def test_lower_candidate_with_pin_1001_installs_with_allow_downgrades_only(self):
+    def test_lower_candidate_with_pin_1001_downloads_and_installs_with_allow_downgrades_only(self):
         self.set_state(candidate=OLDER, pin="1001")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        installs = self.installs()
-        self.assertEqual(len(installs), 1, installs)
-        self.assertIn("--allow-downgrades", installs[0])
-        self.assertIn(f"conet-node={OLDER}", installs[0])
-        self.assertNotIn("allow-change-held-packages", installs[0])
+        self.assertEqual(self.apt_install_order(), ["download", "install"])
+        for line in self.downloads() + self.installs():
+            self.assertIn("--allow-downgrades", line)
+            self.assertIn(f"conet-node={OLDER}", line)
+            self.assertNotIn("allow-change-held-packages", line)
         self.assertEqual(self.reloads(), ["systemctl daemon-reload"])
 
     def test_lower_candidate_needs_pin_priority_1000_or_more(self):
@@ -266,10 +319,10 @@ class Downgrade(PrestartTest):
                 result = self.run_script()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 if installs_expected:
-                    self.assertEqual(len(self.installs()), 1, pin)
+                    self.assertEqual(self.apt_install_order(), ["download", "install"], pin)
                 else:
                     self.assertIn("reason=candidate-older-without-pin", result.stdout)
-                    self.assertEqual(self.installs(), [], pin)
+                    self.assertEqual(self.apt_install_order(), [], pin)
                     self.assertEqual(self.reloads(), [], pin)
 
 
@@ -296,7 +349,7 @@ class FailOpen(PrestartTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reason=update-failed", result.stdout)
         self.assertIn("WARNING", result.stderr)
-        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.apt_install_order(), [])
         self.assertEqual(self.reloads(), [])
 
     def test_policy_failure_keeps_the_installed_version(self):
@@ -304,14 +357,15 @@ class FailOpen(PrestartTest):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reason=policy-failed", result.stdout)
-        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.apt_install_order(), [])
 
-    def test_failed_install_exits_zero_and_does_not_reload(self):
+    def test_failed_install_after_a_good_download_exits_zero_and_does_not_reload(self):
         self.set_state(install_rc="100")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("result=install-failed", result.stdout)
         self.assertIn("WARNING", result.stderr)
+        self.assertEqual(self.apt_install_order(), ["download", "install"])
         self.assertEqual(self.reloads(), [])
         self.assertEqual(self.state_value("installed"), OLD)
 
@@ -349,7 +403,7 @@ class FailOpen(PrestartTest):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("unexpected failure", result.stderr)
-        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.apt_install_order(), [])
 
 
 class ScriptText(unittest.TestCase):
@@ -362,6 +416,12 @@ class ScriptText(unittest.TestCase):
         self.assertIn("set -euo pipefail", text)
         self.assertIn("umask 0022", text)
         self.assertIn("elapsed_s=", text)
+
+    def test_production_paths_are_literal_and_no_test_env_override_exists(self):
+        text = SCRIPT.read_text()
+        self.assertNotIn("CONET_PRESTART_", text)
+        for line in (PROD_SOURCES, PROD_CACHE, "MIN_FREE_MIB=500\n", "DISK_PATH=/\n"):
+            self.assertEqual(text.count(line), 1, line)
 
     def test_no_held_override_no_insecure_flags_and_no_service_manager_verbs(self):
         text = SCRIPT.read_text()

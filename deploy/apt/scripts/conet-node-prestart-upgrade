@@ -14,12 +14,12 @@ export NEEDRESTART_MODE=l
 PKG=conet-node
 START_EPOCH=$(date +%s)
 
-# The four settings below can be overridden only by the offline unit tests
-# (scripts/test_prestart_upgrade.py). The unit sets none of them, so production uses the defaults.
-SOURCES_FILE=${CONET_PRESTART_SOURCES_FILE:-/etc/apt/sources.list.d/conet-node.sources}
-CACHE_DIR=${CONET_PRESTART_CACHE_DIR:-/var/cache/conet-node-prestart-upgrade}
-MIN_FREE_MIB=${CONET_PRESTART_MIN_FREE_MIB:-500}
-DISK_PATH=${CONET_PRESTART_DISK_PATH:-/}
+# Production constants. There are no environment overrides. The offline unit tests
+# (scripts/test_prestart_upgrade.py) run a copy of this file with only the two paths redirected.
+SOURCES_FILE=/etc/apt/sources.list.d/conet-node.sources
+CACHE_DIR=/var/cache/conet-node-prestart-upgrade
+MIN_FREE_MIB=500
+DISK_PATH=/
 LISTS_DIR="$CACHE_DIR/lists"
 ARCHIVES_DIR="$CACHE_DIR/archives"
 
@@ -154,7 +154,17 @@ if [ "$action" = downgrade ]; then
 fi
 log "action=$action from=$installed to=$candidate pin=${pin:-none}"
 
-# 10. Install only the named candidate. Held packages stay held: no flag here overrides a hold.
+# 10. Download the named candidate first. --download-only fetches the archive without running dpkg,
+# so a failed or blocked download ends the run here and dpkg never starts.
+if ! apt-get "${APT_OPTS[@]}" install -y --download-only --only-upgrade ${install_flags[@]+"${install_flags[@]}"} \
+  "$PKG=$candidate"; then
+  cleanup_archives
+  warn "download of $PKG=$candidate failed; nothing was installed and the installed version keeps running"
+  log "result=download-failed from=$installed to=$candidate"
+  exit 0
+fi
+
+# 11. Install the downloaded candidate. Held packages stay held: no flag here overrides a hold.
 if apt-get "${APT_OPTS[@]}" install -y --only-upgrade ${install_flags[@]+"${install_flags[@]}"} \
   -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
   "$PKG=$candidate"; then

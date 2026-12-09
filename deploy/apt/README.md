@@ -11,6 +11,7 @@ package does not use them.
 | `/usr/lib/conet-node/conet-node` | network process (mailbox, entry, forwarding); holds no keys |
 | `/usr/lib/conet-node/conet-signer` | key-holding process, the first-start tool and the import tool |
 | `/usr/lib/systemd/system/conet-node.service`, `conet-signer.service`, `conet-node-first-start.service` | `conet-node.service` is the operator unit. The signer and first-start units are static dependencies. |
+| `/usr/lib/systemd/system/conet-node-prestart-upgrade.service`, `/usr/lib/conet-node/conet-node-prestart-upgrade` | one-shot unit and script that may upgrade the package before the start chain (see "Pre-start upgrade" below); not an operator unit |
 | `/usr/lib/sysusers.d/conet-node.conf` | accounts `conet-signer` (uid 61050) and `conet-node` (uid 61051) |
 | `/usr/lib/tmpfiles.d/conet-node.conf` | `/var/lib/conet-signer` (0700), `/etc/conet-node` (0755), `/etc/credstore.encrypted` (0700, empty) |
 | `/usr/share/doc/conet-node/` | this file, `examples/node.env`, `examples/signer.env`, `examples/init.json`, `copyright` |
@@ -149,6 +150,25 @@ its identity. Nodes that only have `node.env` start with the same flags as befor
 journalctl -u conet-node-first-start -b | grep -E 'source:|wallet:|keyId:'   # same public values as before
 systemctl cat conet-node.service conet-signer.service conet-node-first-start.service | grep -oE -- ' --[a-z][a-z-]*' | sort -u   # options the units pass; compare with the packaged /usr/lib units
 ```
+
+## Pre-start upgrade: conet-node-prestart-upgrade.service
+
+Each time the start chain runs, the one-shot unit `conet-node-prestart-upgrade.service` runs
+`/usr/lib/conet-node/conet-node-prestart-upgrade` before `conet-node-first-start.service`,
+`conet-signer.service` and `conet-node.service`. The script refreshes only the `conet-node` APT source.
+When a newer candidate exists it downloads the candidate first and installs it after a successful
+download; a failed download ends the run before dpkg starts. A lower candidate is installed only when
+its APT pin priority is 1000 or more. A held package is never changed. After a version change the
+script runs `systemctl daemon-reload` only and starts, restarts, enables or stops no unit.
+
+- Ordering uses `Before=` and `Wants=`. Every exit path returns 0, so when the upgrade fails the node
+  starts with the installed version. Every run ends with an `elapsed_s=` line in the journal.
+- `TimeoutStartSec=420` bounds the unit.
+- `conet-node.service` has a planned runtime limit: `RuntimeMaxSec=24h` with
+  `RuntimeRandomizedExtraSec=4h`, which adds a random extra time of up to four hours. When the limit
+  is reached the service stops and, with `Restart=always`, starts again.
+
+Check after an upgrade: `journalctl -b -u conet-node-prestart-upgrade.service` shows the `result=` line.
 
 ## Identity: keep the node identity a CoNET-SI (TS) node already has
 
@@ -391,7 +411,7 @@ of the approved checkout (see "Taking over from a CoNET-SI (TS) node" above).
 After installing, run both checks: the first lists the options the installed units pass, and the second shows the source file of each unit.
 
 ```sh
-systemctl cat conet-node.service conet-signer.service conet-node-first-start.service \
+systemctl cat conet-node.service conet-signer.service conet-node-first-start.service conet-node-prestart-upgrade.service \
   | grep -oE -- ' --[a-z][a-z-]*' | sort -u   # options the units pass; compare with the packaged /usr/lib units
-systemctl cat conet-node.service conet-signer.service conet-node-first-start.service | grep -E '^# /'   # only /usr/lib/... paths, no drop-in
+systemctl cat conet-node.service conet-signer.service conet-node-first-start.service conet-node-prestart-upgrade.service | grep -E '^# /'   # only /usr/lib/... paths, no drop-in
 ```
