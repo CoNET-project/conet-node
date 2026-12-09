@@ -75,6 +75,12 @@ fn w600(p: &Path, bytes: &[u8]) {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+// Explicit 0644, so the fixture does not depend on the umask (0664 is refused by the checks).
+fn w644(p: &Path, bytes: &[u8]) {
+    std::fs::write(p, bytes).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -758,7 +764,7 @@ CREDENTIALS_DIRECTORY=$CRED exec "$@" --insecure-kek-file "$CRED/conet-node-kek"
     }
     fn init(&self, v: Value) {
         let p = self.p("etc/init.json");
-        std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        w644(&p, &serde_json::to_vec(&v).unwrap());
     }
     fn log(&self) -> String {
         std::fs::read_to_string(self.p("tmp/log")).unwrap_or_default()
@@ -1218,7 +1224,7 @@ fn stage_a_ts_import_refuses_instead_of_generating_when_anything_is_off() {
     h.init(id(json!({})));
     let home = h.p("home/tsuser/.CoNET-SI");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("nodeSetup.json"), &setup[..setup.len() / 3]).unwrap();
+    w644(&home.join("nodeSetup.json"), &setup[..setup.len() / 3]);
     let r = h.first_start();
     assert!(!r.ok, "{}", r.stdout);
     assert!(
@@ -1235,7 +1241,7 @@ fn stage_a_ts_import_refuses_instead_of_generating_when_anything_is_off() {
     h.init(json!({"version":1,"identity":{"mode":"ts-import","ts_service_account":"tsuser","expect_wallet":"0x00000000000000000000000000000000000000a1","expect_key_id":k}}));
     let home = h.p("home/tsuser/.CoNET-SI");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("nodeSetup.json"), &setup).unwrap();
+    w644(&home.join("nodeSetup.json"), &setup);
     let r = h.first_start();
     assert!(
         !r.ok && r.stderr.contains("wallet_mismatch"),
@@ -1255,7 +1261,7 @@ fn stage_a_a_ts_import_refused_while_sealing_leaves_the_kek_which_the_rerun_reus
     import("0x00000000000000000000000000000000000000a1");
     let home = h.p("home/tsuser/.CoNET-SI");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("nodeSetup.json"), &setup).unwrap();
+    w644(&home.join("nodeSetup.json"), &setup);
     let r = h.first_start();
     assert!(
         !r.ok && r.stderr.contains("wallet_mismatch"),
@@ -1295,7 +1301,7 @@ fn stage_a_a_damaged_or_secret_bearing_init_json_refuses_before_anything_is_crea
         ),
     ];
     for (bytes, want) in cases {
-        std::fs::write(h.p("etc/init.json"), bytes).unwrap();
+        w644(&h.p("etc/init.json"), bytes);
         let r = h.first_start();
         assert_eq!(r.code, Some(74), "{want}: {}", r.stderr);
         assert!(r.stderr.contains(want), "{want}: {}", r.stderr);

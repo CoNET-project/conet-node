@@ -198,6 +198,12 @@ def stage(out, bin_dir, version, epoch, git_dir=ROOT):
     (deb / "md5sums").write_text("".join(f"{hashlib.md5((tree / r).read_bytes()).hexdigest()}  {r}\n" for r, _ in entries))
     shutil.copyfile(git_dir / "deploy/apt/debian/postinst", deb / "postinst")
     (deb / "postinst").chmod(0o755)
+    # Explicit modes, so the package does not depend on the build host's umask: mkdir and write_text
+    # take their mode from the umask, so every directory and the DEBIAN metadata are set here.
+    for d in [tree, *(p for p in tree.rglob("*") if p.is_dir())]:
+        d.chmod(0o755)
+    for name in ("control", "md5sums"):
+        (deb / name).chmod(0o644)
     for p in sorted(tree.rglob("*")):
         os.utime(p, (epoch, epoch), follow_symlinks=False)
     os.utime(tree, (epoch, epoch))
@@ -240,6 +246,7 @@ def main(argv=None):
             lines += [f"deb {deb.name} sha256 {sha256_file(deb)} bytes {deb.stat().st_size}"]
         record = pending / "BUILD-RECORD.txt"
         record.write_text("\n".join(lines) + "\n")
+        record.chmod(0o644)  # explicit, like the DEBIAN metadata in stage()
 
         final_tree = out / tree.name
         if final_tree.exists():

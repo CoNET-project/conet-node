@@ -1,5 +1,6 @@
 import hashlib
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -128,6 +129,31 @@ class Stage(unittest.TestCase):
                 self.assertEqual(hashlib.md5((tree / rel).read_bytes()).hexdigest(), digest)
             self.assertEqual(os.stat(tree / "DEBIAN/postinst").st_mode & 0o777, 0o755)
             self.assertEqual(int((tree / "usr/lib/conet-node/conet-node").stat().st_mtime), 1_795_801_524)
+
+    def test_staged_modes_are_explicit_and_do_not_follow_the_umask(self):
+        with tempfile.TemporaryDirectory() as t:
+            bins = Path(t, "bin")
+            bins.mkdir()
+            for n in b.BINARIES:
+                (bins / n).write_bytes(fake_elf() + n.encode())
+            out = Path(t, "out")
+            full = "ff0123456789ff0123456789ff0123456789ff0123"
+            old = os.umask(0o077)  # stricter than any build host; the explicit modes must still win
+            try:
+                with patch.object(b, "commit_info", return_value=(full, 1_795_801_524, "20261202")):
+                    b.main(["--bin-dir", str(bins), "--out", str(out), "--allow-dirty", "--stage-only"])
+            finally:
+                os.umask(old)
+            tree = out / "tree"
+            for d in [tree, *(p for p in tree.rglob("*") if p.is_dir())]:
+                self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o755, f"directory {d}")
+            files = [p for p in tree.rglob("*") if p.is_file()]
+            self.assertTrue(files)
+            for f in files:
+                self.assertIn(stat.S_IMODE(os.stat(f).st_mode), (0o644, 0o755), f"file {f}")
+            self.assertEqual(stat.S_IMODE(os.stat(tree / "DEBIAN/control").st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(os.stat(tree / "DEBIAN/md5sums").st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(os.stat(out / "BUILD-RECORD.txt").st_mode), 0o644)
 
     def test_units_users_and_maintainer_script_say_what_the_docs_promise(self):
         root = b.ROOT / "deploy/apt"

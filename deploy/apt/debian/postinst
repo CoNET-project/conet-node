@@ -8,6 +8,7 @@ configure)
         # Keep the explicit legacy Redb preparation tool's fail-closed upgrade guard.
         mkdir -p -m 0755 /var/lib/conet-node-install
         if [ ! -e /var/lib/conet-node-install/upgraded ]; then
+            install -m 0644 /dev/null /var/lib/conet-node-install/upgraded
             printf '%s\n' "$2" > /var/lib/conet-node-install/upgraded
         fi
         for directory in /etc/systemd/system /run/systemd/system; do

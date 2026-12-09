@@ -6,6 +6,7 @@
 use rand_core::{OsRng, RngCore};
 use std::collections::BTreeMap;
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -49,6 +50,8 @@ impl Node {
     fn init(&self, text: &str) -> PathBuf {
         let p = self.p("init.json");
         std::fs::write(&p, text).unwrap();
+        // Explicit mode, so the fixture does not depend on the umask (0664 is refused by the check).
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         p
     }
     fn command(&self, extra: &[&str], health: u16) -> Command {

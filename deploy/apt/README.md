@@ -41,6 +41,8 @@ systemctl enable --now conet-node          # pulls in conet-signer and conet-nod
 journalctl -u conet-node-first-start -b    # the report: source, wallet, keyId (public values only)
 ```
 
+Create `/etc/conet-node/init.json` only with `install -m 0644`, as above, never with a shell redirect or `cp`; then check that `stat -c '%a %U:%G' /etc/conet-node/init.json` prints 644 or a stricter mode.
+
 Use `conet-node.service` for starts, stops, restarts and boot enablement. systemd treats a start of
 an already running unit as success using the same invocation. Direct starts of the internal units
 are refused. A static unit has no boot enablement instructions even if a particular systemctl
