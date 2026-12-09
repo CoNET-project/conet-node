@@ -627,6 +627,7 @@ mod tests {
         let p = d.path().join("init.json");
         assert_eq!(load(&p), Ok(None));
         std::fs::write(&p, br#"{"version":1,"http_port":81}"#).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(load(&p).unwrap().unwrap().http_port, Some(81));
         // Truncated (half-written) file.
         std::fs::write(&p, br#"{"version":1,"http_po"#).unwrap();
