@@ -157,6 +157,8 @@ FILES = [
     ("deploy/apt/systemd/conet-node.service", "usr/lib/systemd/system/conet-node.service", 0o644),
     ("deploy/apt/systemd/conet-signer.service", "usr/lib/systemd/system/conet-signer.service", 0o644),
     ("deploy/apt/systemd/conet-node-first-start.service", "usr/lib/systemd/system/conet-node-first-start.service", 0o644),
+    ("deploy/apt/systemd/conet-node-prestart-upgrade.service", "usr/lib/systemd/system/conet-node-prestart-upgrade.service", 0o644),
+    ("deploy/apt/scripts/conet-node-prestart-upgrade", "usr/lib/conet-node/conet-node-prestart-upgrade", 0o755),
     ("deploy/apt/sysusers.d/conet-node.conf", "usr/lib/sysusers.d/conet-node.conf", 0o644),
     ("deploy/apt/tmpfiles.d/conet-node.conf", "usr/lib/tmpfiles.d/conet-node.conf", 0o644),
     ("deploy/apt/examples/node.env", "usr/share/doc/conet-node/examples/node.env", 0o644),

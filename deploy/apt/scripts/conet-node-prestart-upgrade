@@ -1,0 +1,176 @@
+#!/bin/bash
+# conet-node-prestart-upgrade: upgrades the conet-node package from its APT source before the
+# conet-node start chain runs (see conet-node-prestart-upgrade.service). A newer candidate is
+# installed. A lower candidate is installed only when its pin priority is 1000 or more. A held
+# package is never changed. After a version change it runs systemctl daemon-reload only; it never
+# starts, restarts, stops or enables a unit. Fail-open: every failure logs a line and exits 0, so
+# the installed version starts as before. Every exit path ends with an elapsed_s line.
+set -euo pipefail
+umask 0022
+
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=l
+
+PKG=conet-node
+START_EPOCH=$(date +%s)
+
+# The four settings below can be overridden only by the offline unit tests
+# (scripts/test_prestart_upgrade.py). The unit sets none of them, so production uses the defaults.
+SOURCES_FILE=${CONET_PRESTART_SOURCES_FILE:-/etc/apt/sources.list.d/conet-node.sources}
+CACHE_DIR=${CONET_PRESTART_CACHE_DIR:-/var/cache/conet-node-prestart-upgrade}
+MIN_FREE_MIB=${CONET_PRESTART_MIN_FREE_MIB:-500}
+DISK_PATH=${CONET_PRESTART_DISK_PATH:-/}
+LISTS_DIR="$CACHE_DIR/lists"
+ARCHIVES_DIR="$CACHE_DIR/archives"
+
+# This upgrade reads only the conet-node source, through its own lists and archives.
+APT_OPTS=(
+  -o "Dir::Etc::sourcelist=$SOURCES_FILE"
+  -o "Dir::Etc::sourceparts=-"
+  -o "Dir::State::lists=$LISTS_DIR"
+  -o "Dir::Cache::archives=$ARCHIVES_DIR"
+  -o Acquire::AllowInsecureRepositories=false
+  -o Acquire::AllowDowngradeToInsecureRepositories=false
+  -o Acquire::http::Timeout=15
+  -o Acquire::https::Timeout=15
+  -o Acquire::Retries=2
+  -o DPkg::Lock::Timeout=180
+)
+
+log() { printf 'conet-node-prestart-upgrade: %s\n' "$*"; }
+warn() { printf 'conet-node-prestart-upgrade: WARNING %s\n' "$*" >&2; }
+
+report_elapsed() {
+  local rc=$?
+  printf 'conet-node-prestart-upgrade: exit=%s elapsed_s=%s\n' "$rc" "$(( $(date +%s) - START_EPOCH ))"
+}
+trap report_elapsed EXIT
+# Top-level only, deliberately without set -E: an inherited ERR trap would make a failing command
+# substitution exit 0 silently inside its subshell.
+trap 'warn "unexpected failure at line $LINENO; keeping the installed version"; exit 0' ERR
+
+cleanup_archives() {
+  find "$ARCHIVES_DIR" -maxdepth 1 -name '*.deb' -exec rm -f {} + 2>/dev/null || true
+  find "$ARCHIVES_DIR/partial" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+}
+
+# 1. The conet-node source file must exist.
+if [ ! -f "$SOURCES_FILE" ]; then
+  log "result=skipped reason=no-sources-file source=$SOURCES_FILE"
+  exit 0
+fi
+
+# 2. The package must be installed.
+status=$(dpkg-query -W -f='${Status}' "$PKG" 2>/dev/null || true)
+if [ "$status" != "install ok installed" ]; then
+  log "result=skipped reason=not-installed status=${status:-none}"
+  exit 0
+fi
+
+# 3. A held package is never changed.
+held=$(apt-mark showhold 2>/dev/null || true)
+if grep -qxF "$PKG" <<<"$held"; then
+  log "result=skipped reason=held"
+  exit 0
+fi
+
+# 4. A broken or interrupted dpkg state is left to the operator.
+audit=$(dpkg --audit 2>&1 || true)
+if [ -n "$audit" ]; then
+  warn "dpkg --audit reports an interrupted or broken state; not upgrading"
+  log "result=skipped reason=dpkg-audit"
+  exit 0
+fi
+
+# 5. Enough free space on the root filesystem.
+free=$(df -Pm "$DISK_PATH" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)
+if ! [[ "$free" =~ ^[0-9]+$ ]]; then
+  warn "cannot read the free space on $DISK_PATH; not upgrading"
+  log "result=skipped reason=disk-unknown"
+  exit 0
+fi
+if [ "$free" -lt "$MIN_FREE_MIB" ]; then
+  warn "only ${free} MiB free on $DISK_PATH, below ${MIN_FREE_MIB} MiB; not upgrading"
+  log "result=skipped reason=low-disk free_mib=$free"
+  exit 0
+fi
+
+# 6. Private APT state. The partial directories belong to the APT sandbox user when it exists.
+mkdir -p "$LISTS_DIR/partial" "$ARCHIVES_DIR/partial"
+if id -u _apt >/dev/null 2>&1; then
+  chown _apt "$LISTS_DIR/partial" "$ARCHIVES_DIR/partial" || warn "cannot hand the partial directories to _apt"
+fi
+
+# 7. Refresh only the conet-node source. Network, DNS, signature, or lock failures keep the installed version.
+if ! apt-get "${APT_OPTS[@]}" update; then
+  warn "apt-get update failed (network, DNS, signature or lock); keeping the installed version"
+  log "result=skipped reason=update-failed"
+  exit 0
+fi
+
+# 8. Read the installed version, the candidate and the candidate's pin priority.
+policy=$(apt-cache "${APT_OPTS[@]}" policy "$PKG" 2>/dev/null) || {
+  warn "apt-cache policy failed; keeping the installed version"
+  log "result=skipped reason=policy-failed"
+  exit 0
+}
+installed=$(awk '/^  Installed:/ { print $2; exit }' <<<"$policy")
+candidate=$(awk '/^  Candidate:/ { print $2; exit }' <<<"$policy")
+if [ -z "$installed" ] || [ "$installed" = "(none)" ]; then
+  warn "apt reports no installed version for $PKG although dpkg lists it; not upgrading"
+  log "result=skipped reason=installed-version-unknown"
+  exit 0
+fi
+if [ -z "$candidate" ] || [ "$candidate" = "(none)" ]; then
+  log "result=up-to-date installed=$installed candidate=(none)"
+  exit 0
+fi
+if [ "$candidate" = "$installed" ]; then
+  log "result=up-to-date installed=$installed candidate=$candidate"
+  exit 0
+fi
+pin=$(awk -v want="$candidate" '{ v = $1; if (v == "***") v = $2; if (v == want) { print $NF; exit } }' <<<"$policy")
+
+# 9. Compare in dpkg order.
+if dpkg --compare-versions "$candidate" gt "$installed"; then
+  action=upgrade
+elif dpkg --compare-versions "$candidate" lt "$installed"; then
+  action=downgrade
+elif dpkg --compare-versions "$candidate" eq "$installed"; then
+  log "result=up-to-date installed=$installed candidate=$candidate"
+  exit 0
+else
+  log "result=skipped reason=version-order-unknown installed=$installed candidate=$candidate"
+  exit 0
+fi
+
+install_flags=()
+if [ "$action" = downgrade ]; then
+  if ! { [[ "$pin" =~ ^-?[0-9]+$ ]] && [ "$pin" -ge 1000 ]; }; then
+    log "result=skipped reason=candidate-older-without-pin installed=$installed candidate=$candidate pin=${pin:-none}"
+    exit 0
+  fi
+  install_flags=(--allow-downgrades)
+fi
+log "action=$action from=$installed to=$candidate pin=${pin:-none}"
+
+# 10. Install only the named candidate. Held packages stay held: no flag here overrides a hold.
+if apt-get "${APT_OPTS[@]}" install -y --only-upgrade ${install_flags[@]+"${install_flags[@]}"} \
+  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+  "$PKG=$candidate"; then
+  cleanup_archives
+  now=$(dpkg-query -W -f='${Version}' "$PKG" 2>/dev/null || true)
+  if [ "$now" = "$installed" ]; then
+    log "result=install-no-version-change installed=$now"
+  elif systemctl daemon-reload; then
+    log "result=upgraded from=$installed to=${now:-unknown} daemon_reload=ok"
+  else
+    warn "systemctl daemon-reload failed; the new unit files load at the next daemon reload"
+    log "result=upgraded from=$installed to=${now:-unknown} daemon_reload=failed"
+  fi
+  exit 0
+fi
+cleanup_archives
+warn "apt-get install $PKG=$candidate failed; the installed version keeps running"
+log "result=install-failed from=$installed to=$candidate"
+exit 0

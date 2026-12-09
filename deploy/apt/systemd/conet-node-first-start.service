@@ -9,7 +9,8 @@
 [Unit]
 Description=CoNET node first start (identity and KEK, once)
 Documentation=https://github.com/CoNET-project/conet-node
-After=local-fs.target
+After=local-fs.target conet-node-prestart-upgrade.service
+Wants=conet-node-prestart-upgrade.service
 Before=conet-signer.service
 PartOf=conet-node.service
 RefuseManualStart=yes

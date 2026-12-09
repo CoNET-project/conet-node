@@ -1,0 +1,23 @@
+# conet-node-prestart-upgrade: upgrades the conet-node package from its APT source before the start
+# chain of this boot and before each start of conet-node.service. It is a separate one-shot unit:
+# conet-node-first-start.service runs under ProtectSystem=strict and is a once-per-boot unit that
+# stays active after its start, so the package cannot be replaced there. Ordering uses Before= and
+# Wants= only, never a hard dependency: the script exits 0 on every path, so a failure here never
+# stops the node (fail-open).
+# Only conet-node.service, conet-signer.service and conet-node-first-start.service pull it in.
+[Unit]
+Description=CoNET node package upgrade before start (fail-open)
+Documentation=https://github.com/CoNET-project/conet-node
+After=network-online.target
+Wants=network-online.target
+Before=conet-node-first-start.service conet-signer.service conet-node.service
+PartOf=conet-node.service
+
+[Service]
+Type=oneshot
+StandardInput=null
+TimeoutStartSec=420
+Environment=DEBIAN_FRONTEND=noninteractive
+Environment=NEEDRESTART_MODE=l
+ExecStart=/usr/lib/conet-node/conet-node-prestart-upgrade
+LimitCORE=0

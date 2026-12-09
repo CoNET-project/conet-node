@@ -1,0 +1,376 @@
+"""Offline unit tests for deploy/apt/scripts/conet-node-prestart-upgrade.
+
+Every apt-get, apt-cache, apt-mark, dpkg, dpkg-query, df, systemctl and id call goes to a stub that
+is first on PATH. Each stub records its arguments in a log and answers from a state directory, so
+no test touches the host. The source file, the cache directory and the thresholds come from the
+four settings the script reads for these tests; the packaged unit sets none of them.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import build_deb as b  # noqa: E402  (the repo's dpkg version order, covered by test_build_deb.py)
+
+SCRIPT = b.ROOT / "deploy/apt/scripts/conet-node-prestart-upgrade"
+OLD = "0.0.1+git20261126.ca64f794-1"
+NEW = "0.0.1+git20261209013353.22bb275d-1"
+OLDER = "0.0.1+git20261101.aaaaaaaa-1"
+STUBS = ("dpkg-query", "dpkg", "apt-mark", "apt-get", "apt-cache", "df", "systemctl", "id")
+
+FAKE_PY = r'''
+import os
+import sys
+from pathlib import Path
+
+STATE = Path(os.environ["FAKE_STATE"])
+CALLS = Path(os.environ["FAKE_CALLS"])
+sys.path.insert(0, os.environ["FAKE_LIB"])
+
+
+def get(name, default=""):
+    path = STATE / name
+    return path.read_text().strip() if path.exists() else default
+
+
+def put(name, value):
+    (STATE / name).write_text(value + "\n")
+
+
+tool, args = sys.argv[1], sys.argv[2:]
+env = " ".join(f"{k}={os.environ.get(k, '')}" for k in ("DEBIAN_FRONTEND", "NEEDRESTART_MODE"))
+with CALLS.open("a") as log:
+    log.write(" ".join([tool, *args]) + " | " + env + "\n")
+
+if tool == "dpkg-query":
+    installed = get("installed")
+    fmt = next((a[3:] for a in args if a.startswith("-f=")), "")
+    if not installed:
+        sys.exit(1)
+    if "Status" in fmt:
+        print("install ok installed")
+    elif "Version" in fmt:
+        print(installed)
+    sys.exit(0)
+
+if tool == "apt-mark":
+    held = get("held")
+    if held:
+        print(held)
+    sys.exit(0)
+
+if tool == "dpkg":
+    if args == ["--audit"]:
+        audit = get("audit")
+        if audit:
+            print(audit)
+        sys.exit(0)
+    if len(args) == 4 and args[0] == "--compare-versions":
+        from build_deb import version_compare
+        d = version_compare(args[1], args[3])
+        ok = {"gt": d > 0, "lt": d < 0, "eq": d == 0}[args[2]]
+        sys.exit(0 if ok else 1)
+    sys.exit(2)
+
+if tool == "df":
+    print("Filesystem 1M-blocks Used Available Capacity Mounted on")
+    print(f"/dev/disk1 1000000 1000 {get('free', '5000')} 1% /")
+    sys.exit(0)
+
+if tool == "apt-cache":
+    if get("policy_rc", "0") != "0":
+        sys.exit(int(get("policy_rc")))
+    installed = get("installed")
+    candidate = get("candidate", "(none)")
+    print("conet-node:")
+    print(f"  Installed: {installed or '(none)'}")
+    print(f"  Candidate: {candidate or '(none)'}")
+    print("  Version table:")
+    if candidate and candidate != "(none)":
+        print(f" *** {candidate} {get('pin', '500')}")
+        print("        500 file:/var/lib/apt/lists/fake_Packages")
+        if installed and installed != candidate:
+            print(f"     {installed} 100")
+    sys.exit(0)
+
+if tool == "apt-get":
+    verb = next((a for a in args if a in ("update", "install")), "")
+    if verb == "update":
+        sys.exit(int(get("update_rc", "0")))
+    if verb == "install":
+        target = next((a.split("=", 1)[1] for a in args if a.startswith("conet-node=")), "")
+        rc = int(get("install_rc", "0"))
+        if rc == 0 and target:
+            put("installed", target)
+        sys.exit(rc)
+    sys.exit(2)
+
+if tool == "systemctl":
+    sys.exit(int(get("daemon_reload_rc", "0")) if args == ["daemon-reload"] else 0)
+
+if tool == "id":
+    sys.exit(1)  # the test host has no _apt account
+
+sys.exit(127)
+'''
+
+
+class PrestartTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.calls = self.root / "calls.log"
+        self.calls.write_text("")
+        self.cache = self.root / "cache"
+        self.sources = self.root / "conet-node.sources"
+        self.sources.write_text("Types: deb\nURIs: https://example.invalid/apt\nSuites: stable\nComponents: main\n")
+        fake = self.root / "fake.py"
+        fake.write_text(FAKE_PY)
+        for name in STUBS:
+            stub = self.bin / name
+            stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{fake}" "{name}" "$@"\n')
+            stub.chmod(0o755)
+        self.set_state(
+            installed=OLD, candidate=NEW, pin="500", held="", audit="", free="5000",
+            update_rc="0", install_rc="0", daemon_reload_rc="0", policy_rc="0",
+        )
+
+    def set_state(self, **values):
+        for key, value in values.items():
+            (self.state / key).write_text(f"{value}\n")
+
+    def state_value(self, key):
+        return (self.state / key).read_text().strip()
+
+    def run_script(self, **overrides):
+        env = {
+            "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "LANG": "C",
+            "FAKE_STATE": str(self.state),
+            "FAKE_CALLS": str(self.calls),
+            "FAKE_LIB": str(HERE),
+            "CONET_PRESTART_SOURCES_FILE": str(self.sources),
+            "CONET_PRESTART_CACHE_DIR": str(self.cache),
+            "CONET_PRESTART_MIN_FREE_MIB": "500",
+            "CONET_PRESTART_DISK_PATH": "/",
+        }
+        env.update(overrides)
+        result = subprocess.run(["/bin/bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+        # Every exit path, success or fail-open, ends with the timing line.
+        self.assertIn("elapsed_s=", result.stdout, result.stderr)
+        return result
+
+    def lines(self, tool):
+        return [line for line in self.calls.read_text().splitlines() if line.split(" ", 1)[0] == tool]
+
+    def installs(self):
+        return [line for line in self.lines("apt-get") if " install " in line]
+
+    def reloads(self):
+        return [line.split(" | ", 1)[0] for line in self.lines("systemctl")]
+
+
+class UpToDate(PrestartTest):
+    def test_same_version_only_refreshes_the_source(self):
+        self.set_state(candidate=OLD)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=up-to-date", result.stdout)
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.reloads(), [])
+
+    def test_no_candidate_counts_as_up_to_date(self):
+        self.set_state(candidate="(none)")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=up-to-date", result.stdout)
+        self.assertEqual(self.installs(), [])
+
+
+class Upgrade(PrestartTest):
+    def test_newer_candidate_is_installed_by_name_and_only_the_unit_files_are_reloaded(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=upgraded", result.stdout)
+        installs = self.installs()
+        self.assertEqual(len(installs), 1, installs)
+        self.assertIn(f"conet-node={NEW}", installs[0])
+        self.assertIn("--only-upgrade", installs[0])
+        self.assertIn("-o Dpkg::Options::=--force-confdef", installs[0])
+        self.assertIn("-o Dpkg::Options::=--force-confold", installs[0])
+        self.assertIn("DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l", installs[0])
+        self.assertNotIn("--allow-downgrades", installs[0])
+        self.assertNotIn("allow-change-held-packages", installs[0])
+        # Only daemon-reload: no start, restart, enable or stop of any unit.
+        self.assertEqual(self.reloads(), ["systemctl daemon-reload"])
+        self.assertEqual(self.state_value("installed"), NEW)
+
+    def test_apt_reads_only_the_conet_node_source_and_its_own_cache(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        updates = [line for line in self.lines("apt-get") if " update" in line]
+        self.assertEqual(len(updates), 1, updates)
+        self.assertIn(f"Dir::Etc::sourcelist={self.sources}", updates[0])
+        self.assertIn("Dir::Etc::sourceparts=-", updates[0])
+        self.assertIn("Acquire::AllowInsecureRepositories=false", updates[0])
+        self.assertIn("DPkg::Lock::Timeout=180", updates[0])
+        self.assertTrue((self.cache / "lists" / "partial").is_dir())
+        self.assertTrue((self.cache / "archives" / "partial").is_dir())
+
+
+class Hold(PrestartTest):
+    def test_held_package_is_skipped_before_any_apt_call(self):
+        self.set_state(held="conet-node")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=held", result.stdout)
+        self.assertEqual(self.lines("apt-get"), [])
+        self.assertEqual(self.reloads(), [])
+
+    def test_hold_beats_a_pin_1001_downgrade(self):
+        self.set_state(held="conet-node", candidate=OLDER, pin="1001")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=held", result.stdout)
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.reloads(), [])
+        self.assertEqual(self.state_value("installed"), OLD)
+
+
+class Downgrade(PrestartTest):
+    def test_lower_candidate_with_pin_1001_installs_with_allow_downgrades_only(self):
+        self.set_state(candidate=OLDER, pin="1001")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installs = self.installs()
+        self.assertEqual(len(installs), 1, installs)
+        self.assertIn("--allow-downgrades", installs[0])
+        self.assertIn(f"conet-node={OLDER}", installs[0])
+        self.assertNotIn("allow-change-held-packages", installs[0])
+        self.assertEqual(self.reloads(), ["systemctl daemon-reload"])
+
+    def test_lower_candidate_needs_pin_priority_1000_or_more(self):
+        for pin, installs_expected in (("500", False), ("999", False), ("1000", True)):
+            with self.subTest(pin=pin):
+                self.set_state(candidate=OLDER, pin=pin, installed=OLD)
+                self.calls.write_text("")
+                result = self.run_script()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if installs_expected:
+                    self.assertEqual(len(self.installs()), 1, pin)
+                else:
+                    self.assertIn("reason=candidate-older-without-pin", result.stdout)
+                    self.assertEqual(self.installs(), [], pin)
+                    self.assertEqual(self.reloads(), [], pin)
+
+
+class Disk(PrestartTest):
+    def test_below_500_mib_skips_before_apt(self):
+        self.set_state(free="499")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=low-disk", result.stdout)
+        self.assertIn("WARNING", result.stderr)
+        self.assertEqual(self.lines("apt-get"), [])
+
+    def test_exactly_500_mib_is_enough(self):
+        self.set_state(free="500")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.installs()), 1)
+
+
+class FailOpen(PrestartTest):
+    def test_network_dns_or_signature_failure_keeps_the_installed_version(self):
+        self.set_state(update_rc="100")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=update-failed", result.stdout)
+        self.assertIn("WARNING", result.stderr)
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.reloads(), [])
+
+    def test_policy_failure_keeps_the_installed_version(self):
+        self.set_state(policy_rc="1")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=policy-failed", result.stdout)
+        self.assertEqual(self.installs(), [])
+
+    def test_failed_install_exits_zero_and_does_not_reload(self):
+        self.set_state(install_rc="100")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=install-failed", result.stdout)
+        self.assertIn("WARNING", result.stderr)
+        self.assertEqual(self.reloads(), [])
+        self.assertEqual(self.state_value("installed"), OLD)
+
+    def test_failed_daemon_reload_is_reported_not_fatal(self):
+        self.set_state(daemon_reload_rc="1")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("daemon_reload=failed", result.stdout)
+        self.assertEqual(self.state_value("installed"), NEW)
+
+    def test_dirty_dpkg_state_is_left_to_the_operator(self):
+        self.set_state(audit="dpkg was interrupted, you must manually run 'dpkg --configure -a'")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=dpkg-audit", result.stdout)
+        self.assertEqual(self.lines("apt-get"), [])
+
+    def test_missing_sources_file_skips_without_apt(self):
+        self.sources.unlink()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=no-sources-file", result.stdout)
+        self.assertEqual(self.lines("apt-get"), [])
+
+    def test_package_not_installed_skips(self):
+        self.set_state(installed="")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=not-installed", result.stdout)
+        self.assertEqual(self.lines("apt-get"), [])
+
+    def test_unexpected_error_still_exits_zero(self):
+        # A regular file where the cache directory should be makes mkdir fail: an unplanned error path.
+        self.cache.write_text("not a directory\n")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("unexpected failure", result.stderr)
+        self.assertEqual(self.installs(), [])
+
+
+class ScriptText(unittest.TestCase):
+    def test_script_parses_under_bash(self):
+        result = subprocess.run(["/bin/bash", "-n", str(SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_strict_shell_umask_and_timing_line_are_present(self):
+        text = SCRIPT.read_text()
+        self.assertIn("set -euo pipefail", text)
+        self.assertIn("umask 0022", text)
+        self.assertIn("elapsed_s=", text)
+
+    def test_no_held_override_no_insecure_flags_and_no_service_manager_verbs(self):
+        text = SCRIPT.read_text()
+        for word in (
+            "allow-change-held-packages", "--allow-unauthenticated", "--force-yes", "--insecure",
+            "--qa", "systemctl start", "systemctl restart", "systemctl enable", "systemctl stop",
+        ):
+            self.assertNotIn(word, text, word)
+
+
+if __name__ == "__main__":
+    unittest.main()

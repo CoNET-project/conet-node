@@ -139,12 +139,16 @@ class Stage(unittest.TestCase):
             want = sorted([r for r, _ in entries] + ["DEBIAN/control", "DEBIAN/md5sums", "DEBIAN/postinst"])
             self.assertEqual(files, want)
             self.assertFalse(any(f.startswith("etc/") for f in files))
-            # 12 payload files (fc0939af shipped 10): the first-start unit and examples/init.json are new.
-            # A seal that pins the file set needs its own constant for this commit.
-            self.assertEqual(len(entries), 12)
+            # 14 payload files (fc0939af shipped 10): the first-start unit, examples/init.json, and the
+            # prestart upgrade unit and script are new. A seal that pins the file set needs its own constant for this commit.
+            self.assertEqual(len(entries), 14)
             self.assertIn("usr/lib/systemd/system/conet-node-first-start.service", [r for r, _ in entries])
             self.assertIn("usr/share/doc/conet-node/examples/init.json", [r for r, _ in entries])
-            self.assertEqual(set(r for r, _ in entries if r.startswith("usr/lib/conet-node/")), {"usr/lib/conet-node/conet-node", "usr/lib/conet-node/conet-signer"})
+            self.assertIn("usr/lib/systemd/system/conet-node-prestart-upgrade.service", [r for r, _ in entries])
+            self.assertEqual(
+                set(r for r, _ in entries if r.startswith("usr/lib/conet-node/")),
+                {"usr/lib/conet-node/conet-node", "usr/lib/conet-node/conet-signer", "usr/lib/conet-node/conet-node-prestart-upgrade"},
+            )
             control = (tree / "DEBIAN/control").read_text()
             self.assertIn("Version: 0.0.1+git20261127.1a2b3c4d-1\n", control)
             self.assertIn("Depends: libc6 (>= 2.43-2ubuntu2.3), libgcc-s1 (>= 16-20260322-1ubuntu1), systemd (>= 255)\n", control)
@@ -249,6 +253,48 @@ class Stage(unittest.TestCase):
         files = [src for src, _, _ in b.FILES]
         self.assertIn("deploy/apt/systemd/conet-node-first-start.service", files)
         self.assertIn("deploy/apt/examples/init.json", files)
+
+    def test_prestart_upgrade_is_fail_open_ordered_before_the_chain_and_never_restarts_units(self):
+        root = b.ROOT / "deploy/apt"
+        pre = (root / "systemd/conet-node-prestart-upgrade.service").read_text()
+        first = (root / "systemd/conet-node-first-start.service").read_text()
+        signer = (root / "systemd/conet-signer.service").read_text()
+        node = (root / "systemd/conet-node.service").read_text()
+        script = (root / "scripts/conet-node-prestart-upgrade").read_text()
+        # One-shot without RemainAfterExit, so it runs at every start; never a hard dependency.
+        self.assertIn("\nType=oneshot\n", pre)
+        self.assertNotIn("RemainAfterExit", pre)
+        self.assertNotIn("Requires=", pre)
+        self.assertNotIn("[Install]", pre)
+        self.assertIn("\nStandardInput=null\n", pre)
+        self.assertIn("\nTimeoutStartSec=420\n", pre)
+        self.assertIn("\nEnvironment=DEBIAN_FRONTEND=noninteractive\n", pre)
+        self.assertIn("\nEnvironment=NEEDRESTART_MODE=l\n", pre)
+        self.assertIn("\nExecStart=/usr/lib/conet-node/conet-node-prestart-upgrade\n", pre)
+        self.assertIn("\nBefore=conet-node-first-start.service conet-signer.service conet-node.service\n", pre)
+        self.assertIn("\nPartOf=conet-node.service\n", pre)
+        # The three chain units pull it in with Wants=, so a failure here cannot block them.
+        self.assertIn("\nWants=conet-node-prestart-upgrade.service\n", first)
+        self.assertIn("\nWants=conet-node-prestart-upgrade.service\n", signer)
+        self.assertIn("\nRequires=conet-node-first-start.service\n", signer)
+        self.assertIn("\nWants=network-online.target conet-node-prestart-upgrade.service\n", node)
+        for text in (first, signer, node):
+            after = [w for l in text.splitlines() if l.startswith("After=") for w in l[6:].split()]
+            self.assertIn("conet-node-prestart-upgrade.service", after)
+        # Mechanism A: planned daily restart in the node unit only.
+        self.assertIn("\nRuntimeMaxSec=24h\n", node)
+        self.assertIn("\nRuntimeRandomizedExtraSec=4h\n", node)
+        self.assertNotIn("RuntimeMaxSec", first + signer + pre)
+        # The script: strict shell, explicit umask, timing line, no held override, no service-manager verbs.
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn("umask 0022", script)
+        self.assertIn("elapsed_s=", script)
+        self.assertNotIn("allow-change-held-packages", script)
+        for verb in ("systemctl start", "systemctl restart", "systemctl enable", "systemctl stop"):
+            self.assertNotIn(verb, script, verb)
+        # The new files are in the package list with the right modes.
+        self.assertIn(("deploy/apt/systemd/conet-node-prestart-upgrade.service", "usr/lib/systemd/system/conet-node-prestart-upgrade.service", 0o644), b.FILES)
+        self.assertIn(("deploy/apt/scripts/conet-node-prestart-upgrade", "usr/lib/conet-node/conet-node-prestart-upgrade", 0o755), b.FILES)
 
 
 if __name__ == "__main__":
