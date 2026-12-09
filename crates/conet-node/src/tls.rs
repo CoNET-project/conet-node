@@ -11,11 +11,14 @@ use futures_util::StreamExt;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use rustls_acme::caches::DirCache;
+#[cfg(feature = "test-fault")]
 use rustls_acme::rustls::{ClientConfig, RootCertStore};
 use rustls_acme::{
     is_tls_alpn_challenge, AcmeConfig, AcmeState, CertCache, EventError, EventOk, OrderError,
 };
-use std::path::{Path, PathBuf};
+#[cfg(feature = "test-fault")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -34,6 +37,7 @@ pub enum TlsSource {
         contact: Vec<String>,
         production: bool,
         /// ACME directory URL. None = Let's Encrypt (production or staging, by `production`).
+        /// Only test-fault builds set it; release builds always pass None.
         directory: Option<String>,
         /// PEM file of the CA that signs the directory's HTTPS (test servers only).
         directory_root: Option<PathBuf>,
@@ -96,6 +100,7 @@ pub fn dns01_config(slot: Arc<crate::acme_dns::CertSlot>) -> Arc<ServerConfig> {
 }
 
 /// Client TLS settings for the ACME directory, trusting the PEM roots in `root` only.
+#[cfg(feature = "test-fault")]
 fn directory_client_config(root: &Path) -> std::io::Result<Arc<ClientConfig>> {
     let bad = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
     let pem = std::fs::read(root)?;
@@ -167,20 +172,35 @@ pub fn prepare_tls_with(
             directory_root,
         } => {
             status.set_mode(Mode::Alpn);
+            #[cfg(feature = "test-fault")]
             let directory_url: String = match directory {
                 Some(url) => url,
                 None if production => crate::acme_dns::LETS_ENCRYPT.to_string(),
                 None => crate::acme_dns::LETS_ENCRYPT_STAGING.to_string(),
             };
+            // Release builds have no directory override; the field is always None there.
+            #[cfg(not(feature = "test-fault"))]
+            let directory_url: String = {
+                let _ = directory;
+                if production {
+                    crate::acme_dns::LETS_ENCRYPT.to_string()
+                } else {
+                    crate::acme_dns::LETS_ENCRYPT_STAGING.to_string()
+                }
+            };
             let log_class = directory_class(&directory_url);
             let log_cache = cache.display().to_string();
-            let mut acme = AcmeConfig::new([domain.clone()])
+            let acme = AcmeConfig::new([domain.clone()])
                 .contact(contact.into_iter().map(|c| format!("mailto:{c}")))
                 .cache(DirCache::new(cache.clone()))
                 .directory(&directory_url);
-            if let Some(root) = &directory_root {
-                acme = acme.client_tls_config(directory_client_config(root)?);
-            }
+            #[cfg(feature = "test-fault")]
+            let acme = match &directory_root {
+                Some(root) => acme.client_tls_config(directory_client_config(root)?),
+                None => acme,
+            };
+            #[cfg(not(feature = "test-fault"))]
+            let _ = directory_root;
             let state = acme.state();
             let challenge = state.challenge_rustls_config();
             let default = state.default_rustls_config();

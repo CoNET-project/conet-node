@@ -57,6 +57,7 @@ pub struct Dns01Opts {
     pub contact: Vec<String>,
     pub directory: String,
     /// Extra root for the ACME server's own HTTPS (test servers only).
+    #[cfg(feature = "test-fault")]
     pub directory_root: Option<PathBuf>,
     /// Base URL of the DNS daemon; requests go to `{daemon}/acme/dns01`.
     pub daemon: String,
@@ -73,6 +74,7 @@ impl Dns01Opts {
             cache,
             contact: Vec::new(),
             directory: LETS_ENCRYPT.into(),
+            #[cfg(feature = "test-fault")]
             directory_root: None,
             daemon,
             renew_before: Duration::from_secs(30 * 86400),
@@ -285,10 +287,13 @@ pub fn load_cached(opts: &Dns01Opts) -> Option<Issued> {
 }
 
 async fn account(opts: &Dns01Opts) -> Result<Account, String> {
+    #[cfg(feature = "test-fault")]
     let builder = || match &opts.directory_root {
         Some(root) => Account::builder_with_root(root),
         None => Account::builder(),
     };
+    #[cfg(not(feature = "test-fault"))]
+    let builder = Account::builder;
     let path = opts.cache.join("dns01-account.json");
     if let Ok(raw) = std::fs::read(&path) {
         let creds: AccountCredentials = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;

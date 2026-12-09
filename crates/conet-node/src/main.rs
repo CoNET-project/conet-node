@@ -123,7 +123,7 @@ fn max_body_from(value: Option<&str>) -> Result<Option<usize>, String> {
 /// followed by another flag, empty, or blank), would otherwise fall back to a default, to a
 /// different route, key, storage or certificate source, or to a built-in address. The node
 /// refuses to start instead. Only the flag name is printed, never a value.
-const FAIL_CLOSED_FLAGS: [&str; 30] = [
+const FAIL_CLOSED_FLAGS: [&str; 28] = [
     "--ts-mailbox-digest",
     "--import-ts-mailbox",
     "--export-ts-mailbox",
@@ -143,8 +143,6 @@ const FAIL_CLOSED_FLAGS: [&str; 30] = [
     "--acme-mode",
     "--tls-domain",
     "--acme-contact",
-    "--acme-directory",
-    "--acme-directory-root",
     "--webrtc-public",
     "--public-ip",
     "--max-body",
@@ -156,9 +154,13 @@ const FAIL_CLOSED_FLAGS: [&str; 30] = [
     "--runtime-state-dir",
 ];
 
-/// Test-fault builds only: the value flag of the test-fault evidence log fails closed the same way.
+/// Test-fault builds only: these value flags fail closed the same way (evidence log, ACME directory).
 #[cfg(feature = "test-fault")]
-const FAIL_CLOSED_TEST_FLAGS: &[&str] = &["--evidence-log"];
+const FAIL_CLOSED_TEST_FLAGS: &[&str] = &[
+    "--evidence-log",
+    "--acme-directory",
+    "--acme-directory-root",
+];
 #[cfg(not(feature = "test-fault"))]
 const FAIL_CLOSED_TEST_FLAGS: &[&str] = &[];
 
@@ -178,6 +180,26 @@ fn valueless_flag(args: &[String]) -> Option<&'static str> {
                 .enumerate()
                 .any(|(i, a)| a == f && !has_value(args.get(i + 1)))
         })
+}
+
+/// ACME directory URL override (Pebble, tests only). Release builds never read it.
+#[cfg(feature = "test-fault")]
+fn acme_directory_override() -> Option<String> {
+    arg("--acme-directory")
+}
+#[cfg(not(feature = "test-fault"))]
+fn acme_directory_override() -> Option<String> {
+    None
+}
+
+/// Extra root for the ACME directory's HTTPS (Pebble, tests only). Release builds never read it.
+#[cfg(feature = "test-fault")]
+fn acme_directory_root_override() -> Option<std::path::PathBuf> {
+    arg("--acme-directory-root").map(std::path::PathBuf::from)
+}
+#[cfg(not(feature = "test-fault"))]
+fn acme_directory_root_override() -> Option<std::path::PathBuf> {
+    None
 }
 
 /// A flag whose value counts only when it is non-blank. Used for `--rpc` and `--api-base`, so a
@@ -606,9 +628,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cache: cache()?,
                     contact: arg("--acme-contact").into_iter().collect(),
                     production: !staging,
-                    // Same flags as DNS-01; unset in the production unit, so Let's Encrypt is used.
-                    directory: arg("--acme-directory"),
-                    directory_root: arg("--acme-directory-root").map(Into::into),
+                    // Same overrides as DNS-01; release builds have none, so Let's Encrypt is used.
+                    directory: acme_directory_override(),
+                    directory_root: acme_directory_root_override(),
                 },
                 AcmeMode::Dns01 => {
                     // The daemon derives the TXT name from the key ID, so no --tls-domain here.
@@ -623,14 +645,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or("--acme-dns-daemon <url> (DNS-01: the project's DNS daemon)")?;
                     let mut opts = Dns01Opts::new(domain, cache()?, daemon.clone());
                     opts.contact = arg("--acme-contact").into_iter().collect();
-                    opts.directory = arg("--acme-directory").unwrap_or_else(|| {
+                    opts.directory = acme_directory_override().unwrap_or_else(|| {
                         if staging {
                             acme_dns::LETS_ENCRYPT_STAGING.into()
                         } else {
                             acme_dns::LETS_ENCRYPT.into()
                         }
                     });
-                    opts.directory_root = arg("--acme-directory-root").map(Into::into);
+                    #[cfg(feature = "test-fault")]
+                    {
+                        opts.directory_root = acme_directory_root_override();
+                    }
                     TlsSource::Dns01 {
                         daemon: acme_dns::daemon_for(&ctx, &daemon),
                         opts,

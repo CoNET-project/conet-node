@@ -70,6 +70,7 @@ class Binary(unittest.TestCase):
                 b"--ts-root-home",
                 b"--ts-unit-dirs",
                 b"injected read error",
+                b"--acme-directory",
             )
             # This list is literal, not a loop over the packager's markers, so every marker must be listed here.
             self.assertEqual(sorted(flags), sorted(b.TEST_INPUT_MARKERS))
