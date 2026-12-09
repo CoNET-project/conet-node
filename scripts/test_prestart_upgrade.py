@@ -8,6 +8,7 @@ that is first on PATH. Each stub records its arguments in a log and answers from
 no test touches the host.
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ SCRIPT = b.ROOT / "deploy/apt/scripts/conet-node-prestart-upgrade"
 OLD = "0.0.1+git20261126.ca64f794-1"
 NEW = "0.0.1+git20261209013353.22bb275d-1"
 OLDER = "0.0.1+git20261101.aaaaaaaa-1"
-STUBS = ("dpkg-query", "dpkg", "apt-mark", "apt-get", "apt-cache", "df", "systemctl", "id")
+STUBS = ("dpkg-query", "dpkg", "apt-mark", "apt-get", "apt-cache", "df", "systemctl", "id", "date")
 PROD_SOURCES = "SOURCES_FILE=/etc/apt/sources.list.d/conet-node.sources\n"
 PROD_CACHE = "CACHE_DIR=/var/cache/conet-node-prestart-upgrade\n"
 
@@ -45,10 +46,19 @@ def put(name, value):
     (STATE / name).write_text(value + "\n")
 
 
+def advance(seconds):
+    # The test clock starts at 1000000 and moves only where a stub says so (the script reads date +%s).
+    put("clock", str(int(get("clock", "1000000")) + int(seconds)))
+
+
 tool, args = sys.argv[1], sys.argv[2:]
 env = " ".join(f"{k}={os.environ.get(k, '')}" for k in ("DEBIAN_FRONTEND", "NEEDRESTART_MODE"))
 with CALLS.open("a") as log:
     log.write(" ".join([tool, *args]) + " | " + env + "\n")
+
+if tool == "date":
+    print(get("clock", "1000000"))
+    sys.exit(0)
 
 if tool == "dpkg-query":
     installed = get("installed")
@@ -104,11 +114,24 @@ if tool == "apt-cache":
 if tool == "apt-get":
     verb = next((a for a in args if a in ("update", "install")), "")
     if verb == "update":
+        advance(get("update_secs", "0"))
         sys.exit(int(get("update_rc", "0")))
     if verb == "install":
         target = next((a.split("=", 1)[1] for a in args if a.startswith("conet-node=")), "")
-        if "--download-only" in args:
+        downloading = "--download-only" in args
+        # The dpkg lock: another process holds it for lock_hold seconds (download_lock_hold for a
+        # download). apt waits at most the DPkg::Lock::Timeout it was given, then exits 100 without
+        # running dpkg.
+        locks = [a for a in args if a.startswith("DPkg::Lock::Timeout=")]
+        wait_max = int(locks[-1].split("=", 1)[1]) if locks else 0
+        hold = int(get("download_lock_hold" if downloading else "lock_hold", "0"))
+        if hold > wait_max:
+            advance(wait_max)
+            sys.exit(100)
+        advance(hold)
+        if downloading:
             # A download fetches the archive only; the installed version does not change.
+            advance(get("download_secs", "0"))
             sys.exit(int(get("download_rc", "0")))
         rc = int(get("install_rc", "0"))
         if rc == 0 and target:
@@ -247,7 +270,7 @@ class Upgrade(PrestartTest):
         self.assertIn(f"Dir::Etc::sourcelist={self.sources}", updates[0])
         self.assertIn("Dir::Etc::sourceparts=-", updates[0])
         self.assertIn("Acquire::AllowInsecureRepositories=false", updates[0])
-        self.assertIn("DPkg::Lock::Timeout=180", updates[0])
+        self.assertNotIn("DPkg::Lock::Timeout", updates[0])  # the update step never takes the dpkg lock
         self.assertTrue((self.cache / "lists" / "partial").is_dir())
         self.assertTrue((self.cache / "archives" / "partial").is_dir())
 
@@ -406,10 +429,91 @@ class FailOpen(PrestartTest):
         self.assertEqual(self.apt_install_order(), [])
 
 
+class Budget(PrestartTest):
+    """The whole run stays inside TOTAL_BUDGET_S (420 s). The test clock moves only where a stub says
+    so: update_secs, download_secs, and the dpkg lock holds (lock_hold, download_lock_hold)."""
+
+    def lock_waits(self, lines):
+        return [int(re.search(r"DPkg::Lock::Timeout=(\d+)", line).group(1)) for line in lines]
+
+    def test_enough_budget_installs_as_before_with_full_lock_waits(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=upgraded", result.stdout)
+        self.assertNotIn("reason=budget", result.stdout)
+        self.assertEqual(self.apt_install_order(), ["download", "install"])
+        self.assertEqual(self.lock_waits(self.downloads()), [180])
+        self.assertEqual(self.lock_waits(self.installs()), [180])
+
+    def test_install_is_skipped_when_less_than_dpkg_plus_margin_is_left(self):
+        self.set_state(download_secs="350")  # 70 s left after the download, below 60 + 30
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=skipped reason=budget", result.stdout)
+        self.assertIn("left_s=70", result.stdout)
+        self.assertIn("WARNING", result.stderr)
+        self.assertEqual(self.apt_install_order(), ["download"])
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.reloads(), [])
+        self.assertEqual(self.state_value("installed"), OLD)
+
+    def test_exactly_dpkg_plus_margin_left_still_installs_with_no_lock_wait(self):
+        self.set_state(download_secs="330")  # 90 s left: exactly 60 + 30
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=upgraded", result.stdout)
+        self.assertEqual(self.lock_waits(self.installs()), [0])
+        self.assertEqual(self.state_value("installed"), NEW)
+
+    def test_second_lock_wait_is_cut_to_the_budget_left(self):
+        self.set_state(download_secs="200")  # 220 s left: install wait min(180, 220 - 90) = 130
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lock_waits(self.downloads()), [180])
+        self.assertEqual(self.lock_waits(self.installs()), [130])
+        self.assertIn("result=upgraded", result.stdout)
+
+    def test_lock_held_past_the_cut_wait_fails_open_inside_the_budget(self):
+        self.set_state(download_secs="200", lock_hold="200")  # waits 130 s, then gives up
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=install-failed", result.stdout)
+        self.assertIn("elapsed_s=330", result.stdout)  # 200 s download + 130 s lock wait, below 420
+        self.assertEqual(self.reloads(), [])
+        self.assertEqual(self.state_value("installed"), OLD)
+
+    def test_download_lock_wait_is_bounded_by_the_budget(self):
+        self.set_state(update_secs="300")  # 120 s left at download: wait min(180, 120 - 90) = 30
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lock_waits(self.downloads()), [30])
+        self.assertEqual(self.lock_waits(self.installs()), [30])
+        self.assertIn("result=upgraded", result.stdout)
+
+    def test_download_lock_held_past_its_wait_never_reaches_dpkg(self):
+        self.set_state(update_secs="300", download_lock_hold="100")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result=download-failed", result.stdout)
+        self.assertEqual(self.lock_waits(self.downloads()), [30])
+        self.assertEqual(self.apt_install_order(), ["download"])
+        self.assertEqual(self.reloads(), [])
+        self.assertEqual(self.state_value("installed"), OLD)
+
+
 class ScriptText(unittest.TestCase):
     def test_script_parses_under_bash(self):
         result = subprocess.run(["/bin/bash", "-n", str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_total_budget_equals_the_unit_timeout_start(self):
+        # TOTAL_BUDGET_S in the script and TimeoutStartSec in the unit must change together.
+        budget = re.search(r"^TOTAL_BUDGET_S=(\d+)$", SCRIPT.read_text(), re.M)
+        unit = (b.ROOT / "deploy/apt/systemd/conet-node-prestart-upgrade.service").read_text()
+        timeout = re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M)
+        self.assertIsNotNone(budget)
+        self.assertIsNotNone(timeout)
+        self.assertEqual(budget.group(1), timeout.group(1))
 
     def test_strict_shell_umask_and_timing_line_are_present(self):
         text = SCRIPT.read_text()

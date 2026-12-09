@@ -498,6 +498,18 @@ CASES = [
         set(),
         0,
     ),
+    (
+        "mutation (S3): a CONET_PRESTART_X override in the packaged prestart script is counted",
+        {"deploy/apt/scripts/conet-node-prestart-upgrade": "#!/bin/bash\nSRC=\"${CONET_PRESTART_X:-/etc/apt/sources.list.d/conet-node.sources}\"\n"},
+        {("deploy/apt/scripts/conet-node-prestart-upgrade", 2, "CONET_PRESTART_")},
+        1,
+    ),
+    (
+        "CONET_PRESTART_ named in scripts/test_prestart_upgrade.py is allowed (scripts-test location)",
+        {"scripts/test_prestart_upgrade.py": "assert 'CONET_PRESTART_' not in text\n"},
+        set(),
+        0,
+    ),
 ]
 
 

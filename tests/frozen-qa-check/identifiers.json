@@ -1,5 +1,5 @@
 {
-  "manifest_version": "1.4.0",
+  "manifest_version": "1.5.0",
   "scope": "conet-node Rust tree at one commit: crates/*, tools/*, scripts/*, deploy/*, root build scripts and .github/workflows. Frozen-source scan; not a build.",
   "change_rule": "Add or change an entry in the same commit that introduces a new QA code type (Global dev rules: 合入 main 前拦截 QA 代码, item 5). Never rename, split or move an identifier to pass the check (item 6). Line references are at baseline 45c5ab32.",
   "identifiers": [
@@ -116,6 +116,12 @@
       "kind": "regex",
       "pattern": "\\bfn fault\\(",
       "source": "crates/si-signer/src/atomic.rs:59 (test-fault gate at :58) and :71 (cfg(not) no-op, ungated)"
+    },
+    {
+      "id": "CONET_PRESTART_",
+      "kind": "regex",
+      "pattern": "CONET_PRESTART_[A-Za-z0-9_]*",
+      "source": "Test-only environment overrides of the prestart upgrade script (J1541 S3). 3deb6061 read CONET_PRESTART_* variables; removed in d118a08b. scripts/test_prestart_upgrade.py asserts the name is absent (scripts-test location, not counted)."
     },
     {
       "id": "CONET_TEST_FAULT",

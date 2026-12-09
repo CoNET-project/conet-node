@@ -4,7 +4,8 @@
 # installed. A lower candidate is installed only when its pin priority is 1000 or more. A held
 # package is never changed. After a version change it runs systemctl daemon-reload only; it never
 # starts, restarts, stops or enables a unit. Fail-open: every failure logs a line and exits 0, so
-# the installed version starts as before. Every exit path ends with an elapsed_s line.
+# the installed version starts as before. Every exit path ends with an elapsed_s line. The whole
+# run stays inside TOTAL_BUDGET_S, so systemd never stops a dpkg run in the middle.
 set -euo pipefail
 umask 0022
 
@@ -23,7 +24,17 @@ DISK_PATH=/
 LISTS_DIR="$CACHE_DIR/lists"
 ARCHIVES_DIR="$CACHE_DIR/archives"
 
-# This upgrade reads only the conet-node source, through its own lists and archives.
+# Time budget for the whole run, counted from START_EPOCH. TOTAL_BUDGET_S must equal TimeoutStartSec
+# in conet-node-prestart-upgrade.service: change both together (the unit test checks that they match).
+# dpkg starts only when DPKG_INSTALL_MAX_S + BUDGET_MARGIN_S seconds are left, and every dpkg-lock wait
+# is capped so that the wait, the dpkg run and the margin all fit in the budget.
+TOTAL_BUDGET_S=420
+DPKG_INSTALL_MAX_S=60
+BUDGET_MARGIN_S=30
+DPKG_LOCK_MAX_S=180
+
+# This upgrade reads only the conet-node source, through its own lists and archives. The dpkg lock
+# wait is not set here: the download and install steps each set their own, bounded by the budget.
 APT_OPTS=(
   -o "Dir::Etc::sourcelist=$SOURCES_FILE"
   -o "Dir::Etc::sourceparts=-"
@@ -34,7 +45,6 @@ APT_OPTS=(
   -o Acquire::http::Timeout=15
   -o Acquire::https::Timeout=15
   -o Acquire::Retries=2
-  -o DPkg::Lock::Timeout=180
 )
 
 log() { printf 'conet-node-prestart-upgrade: %s\n' "$*"; }
@@ -52,6 +62,20 @@ trap 'warn "unexpected failure at line $LINENO; keeping the installed version"; 
 cleanup_archives() {
   find "$ARCHIVES_DIR" -maxdepth 1 -name '*.deb' -exec rm -f {} + 2>/dev/null || true
   find "$ARCHIVES_DIR/partial" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+}
+
+# Seconds of the run budget still left.
+budget_left() {
+  echo $(( START_EPOCH + TOTAL_BUDGET_S - $(date +%s) ))
+}
+
+# The dpkg lock wait for a step that must leave room for the dpkg run: at most DPKG_LOCK_MAX_S, at
+# most the budget left minus the reserve, and never below 0.
+lock_wait_for() {
+  local lock_s=$(( $1 - DPKG_INSTALL_MAX_S - BUDGET_MARGIN_S ))
+  if [ "$lock_s" -gt "$DPKG_LOCK_MAX_S" ]; then lock_s=$DPKG_LOCK_MAX_S; fi
+  if [ "$lock_s" -lt 0 ]; then lock_s=0; fi
+  echo "$lock_s"
 }
 
 # 1. The conet-node source file must exist.
@@ -155,8 +179,10 @@ fi
 log "action=$action from=$installed to=$candidate pin=${pin:-none}"
 
 # 10. Download the named candidate first. --download-only fetches the archive without running dpkg,
-# so a failed or blocked download ends the run here and dpkg never starts.
-if ! apt-get "${APT_OPTS[@]}" install -y --download-only --only-upgrade ${install_flags[@]+"${install_flags[@]}"} \
+# so a failed or blocked download ends the run here and dpkg never starts. Its dpkg lock wait is
+# bounded by the budget too, so a long wait here cannot push the install past the budget.
+download_lock_s=$(lock_wait_for "$(budget_left)")
+if ! apt-get "${APT_OPTS[@]}" -o "DPkg::Lock::Timeout=$download_lock_s" install -y --download-only --only-upgrade ${install_flags[@]+"${install_flags[@]}"} \
   "$PKG=$candidate"; then
   cleanup_archives
   warn "download of $PKG=$candidate failed; nothing was installed and the installed version keeps running"
@@ -165,7 +191,17 @@ if ! apt-get "${APT_OPTS[@]}" install -y --download-only --only-upgrade ${instal
 fi
 
 # 11. Install the downloaded candidate. Held packages stay held: no flag here overrides a hold.
-if apt-get "${APT_OPTS[@]}" install -y --only-upgrade ${install_flags[@]+"${install_flags[@]}"} \
+# dpkg starts only when the budget left covers the dpkg run and the margin. The lock wait is then
+# capped so that wait + dpkg run + margin fit in the budget.
+left_s=$(budget_left)
+if [ "$left_s" -lt $(( DPKG_INSTALL_MAX_S + BUDGET_MARGIN_S )) ]; then
+  cleanup_archives
+  warn "only ${left_s} s of the ${TOTAL_BUDGET_S} s budget left, too little for dpkg; keeping the installed version"
+  log "result=skipped reason=budget from=$installed to=$candidate left_s=$left_s"
+  exit 0
+fi
+install_lock_s=$(lock_wait_for "$left_s")
+if apt-get "${APT_OPTS[@]}" -o "DPkg::Lock::Timeout=$install_lock_s" install -y --only-upgrade ${install_flags[@]+"${install_flags[@]}"} \
   -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
   "$PKG=$candidate"; then
   cleanup_archives
