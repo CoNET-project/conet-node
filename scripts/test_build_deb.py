@@ -272,12 +272,17 @@ class Stage(unittest.TestCase):
         self.assertIn("\nEnvironment=NEEDRESTART_MODE=l\n", pre)
         self.assertIn("\nExecStart=/usr/lib/conet-node/conet-node-prestart-upgrade\n", pre)
         self.assertIn("\nBefore=conet-node-first-start.service conet-signer.service conet-node.service\n", pre)
-        self.assertIn("\nPartOf=conet-node.service\n", pre)
-        # The three chain units pull it in with Wants=, so a failure here cannot block them.
-        self.assertIn("\nWants=conet-node-prestart-upgrade.service\n", first)
-        self.assertIn("\nWants=conet-node-prestart-upgrade.service\n", signer)
+        # The upgrade unit is not bound to conet-node.service: a stop or restart never signals dpkg.
+        self.assertNotIn("PartOf", pre)
+        # Only conet-node.service pulls the upgrade check in (Wants=). The signer and first-start units
+        # only order after it (After=), so a restart of the signer alone never upgrades the package.
+        self.assertNotIn("Wants=conet-node-prestart-upgrade", first)
+        self.assertNotIn("Wants=conet-node-prestart-upgrade", signer)
         self.assertIn("\nRequires=conet-node-first-start.service\n", signer)
         self.assertIn("\nWants=network-online.target conet-node-prestart-upgrade.service\n", node)
+        self.assertIn("\nAfter=local-fs.target conet-node-prestart-upgrade.service\n", first)
+        self.assertIn("\nAfter=local-fs.target conet-node-first-start.service conet-node-prestart-upgrade.service\n", signer)
+        self.assertIn("\nAfter=network-online.target conet-signer.service conet-node-prestart-upgrade.service\n", node)
         for text in (first, signer, node):
             after = [w for l in text.splitlines() if l.startswith("After=") for w in l[6:].split()]
             self.assertIn("conet-node-prestart-upgrade.service", after)

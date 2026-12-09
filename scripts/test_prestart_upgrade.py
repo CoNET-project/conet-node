@@ -501,6 +501,38 @@ class Budget(PrestartTest):
         self.assertEqual(self.state_value("installed"), OLD)
 
 
+class UnitWiring(unittest.TestCase):
+    """Only conet-node.service pulls the upgrade check in (Wants=). The signer and first-start units only
+    order after it (After=). The upgrade unit is not bound to conet-node.service (no PartOf)."""
+
+    def setUp(self):
+        systemd = b.ROOT / "deploy/apt/systemd"
+        self.pre = (systemd / "conet-node-prestart-upgrade.service").read_text()
+        self.node = (systemd / "conet-node.service").read_text()
+        self.signer = (systemd / "conet-signer.service").read_text()
+        self.first = (systemd / "conet-node-first-start.service").read_text()
+
+    def test_signer_and_first_start_do_not_pull_the_upgrade_check_in(self):
+        self.assertNotIn("Wants=conet-node-prestart-upgrade", self.signer)
+        self.assertNotIn("Wants=conet-node-prestart-upgrade", self.first)
+
+    def test_conet_node_still_pulls_the_upgrade_check_in(self):
+        self.assertIn("\nWants=network-online.target conet-node-prestart-upgrade.service\n", self.node)
+
+    def test_upgrade_unit_is_not_bound_to_conet_node(self):
+        self.assertNotIn("PartOf", self.pre)
+        self.assertIn("\nBefore=conet-node-first-start.service conet-signer.service conet-node.service\n", self.pre)
+
+    def test_after_ordering_is_unchanged(self):
+        self.assertIn("\nAfter=network-online.target conet-signer.service conet-node-prestart-upgrade.service\n", self.node)
+        self.assertIn("\nAfter=local-fs.target conet-node-first-start.service conet-node-prestart-upgrade.service\n", self.signer)
+        self.assertIn("\nAfter=local-fs.target conet-node-prestart-upgrade.service\n", self.first)
+
+    def test_partof_stays_on_signer_and_first_start(self):
+        self.assertIn("\nPartOf=conet-node.service\n", self.signer)
+        self.assertIn("\nPartOf=conet-node.service\n", self.first)
+
+
 class ScriptText(unittest.TestCase):
     def test_script_parses_under_bash(self):
         result = subprocess.run(["/bin/bash", "-n", str(SCRIPT)], capture_output=True, text=True)

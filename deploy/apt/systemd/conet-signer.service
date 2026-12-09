@@ -10,8 +10,8 @@ After=local-fs.target conet-node-first-start.service conet-node-prestart-upgrade
 # The first-start unit makes (or checks) the KEK credential and the keystore before this unit runs.
 # If it refuses, this unit and conet-node (which Requires this one) do not start.
 Requires=conet-node-first-start.service
-# The package upgrade check runs first and never blocks this unit (Wants, not Requires).
-Wants=conet-node-prestart-upgrade.service
+# The package upgrade check is ordered before this unit (After=) but is not pulled in here, so a
+# restart of this unit alone never upgrades the package. conet-node.service pulls it in with Wants=.
 PartOf=conet-node.service
 RefuseManualStart=yes
 RefuseManualStop=yes

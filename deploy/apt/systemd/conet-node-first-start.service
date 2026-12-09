@@ -9,8 +9,9 @@
 [Unit]
 Description=CoNET node first start (identity and KEK, once)
 Documentation=https://github.com/CoNET-project/conet-node
+# The package upgrade check is ordered before this unit (After=) but is not pulled in here;
+# conet-node.service pulls it in with Wants=.
 After=local-fs.target conet-node-prestart-upgrade.service
-Wants=conet-node-prestart-upgrade.service
 Before=conet-signer.service
 PartOf=conet-node.service
 RefuseManualStart=yes

@@ -161,12 +161,17 @@ download; a failed download ends the run before dpkg starts. A lower candidate i
 its APT pin priority is 1000 or more. A held package is never changed. After a version change the
 script runs `systemctl daemon-reload` only and starts, restarts, enables or stops no unit.
 
-- Ordering uses `Before=` and `Wants=`. Every exit path returns 0, so when the upgrade fails the node
-  starts with the installed version. Every run ends with an `elapsed_s=` line in the journal.
+- Units: `conet-node.service` pulls the unit in with `Wants=`. `conet-signer.service` and
+  `conet-node-first-start.service` only order after it (`After=`), so restarting the signer alone does not run
+  the upgrade. The unit has no `PartOf=` binding to `conet-node.service`, so a stop or restart of that unit never
+  signals a dpkg run in progress. Every exit path returns 0, so when the upgrade fails the node starts with the
+  installed version. Every run ends with an `elapsed_s=` line in the journal.
 - `TimeoutStartSec=420` bounds the unit.
 - `conet-node.service` has a planned runtime limit: `RuntimeMaxSec=24h` with
   `RuntimeRandomizedExtraSec=4h`, which adds a random extra time of up to four hours. When the limit
   is reached the service stops and, with `Restart=always`, starts again.
+- Monitoring: judge failures by `err`-level journal entries only. Each planned restart may log one warning-level
+  line, `conet-node.service: Failed with result 'timeout'.` That warning is expected and is not a failure.
 
 Check after an upgrade: `journalctl -b -u conet-node-prestart-upgrade.service` shows the `result=` line.
 
