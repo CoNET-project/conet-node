@@ -417,16 +417,19 @@ async fn accept_tls(
 ) -> std::io::Result<()> {
     let slots = Arc::new(Semaphore::new(ctx.max_connections));
     loop {
-        let (tcp, peer) = listener.accept().await?;
+        let (tcp, mut peer) = listener.accept().await?;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };
+        // Same dual-stack canonicalization as `server::serve` (RNV-15 A+ / D2).
+        let peer_ip = peer.ip().to_canonical();
         let Some(slot) = ctx
             .ip_limiter
-            .admit(peer.ip(), ctx.routes.is_node_ip(peer.ip()))
+            .admit(peer_ip, ctx.routes.is_node_ip(peer_ip))
         else {
             continue;
         };
+        peer.set_ip(peer_ip);
         let (ctx, default_cfg, challenge_cfg) =
             (ctx.clone(), default_cfg.clone(), challenge_cfg.clone());
         tokio::spawn(async move {

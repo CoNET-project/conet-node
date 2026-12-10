@@ -65,6 +65,8 @@ impl IpLimiter {
 
     /// Admit a new connection: a free connection slot and (for clients) one token.
     pub fn admit(self: &Arc<Self>, ip: IpAddr, is_node: bool) -> Option<ConnSlot> {
+        // Keep IPv4 and ::ffff:a.b.c.d in one bucket (RNV-15).
+        let ip = ip.to_canonical();
         let mut g = self.inner.lock().expect("limiter");
         let cap = if is_node {
             self.policy.node_max_conns
@@ -104,7 +106,7 @@ impl IpLimiter {
             .lock()
             .expect("limiter")
             .conns
-            .get(&ip)
+            .get(&ip.to_canonical())
             .copied()
             .unwrap_or(0)
     }
@@ -140,5 +142,83 @@ mod tests {
         assert!(l.admit(n, true).is_none());
         drop(s);
         assert_eq!(l.open_connections(n), 0);
+    }
+
+    #[test]
+    fn admit_shares_connection_cap_and_token_bucket_across_v4_and_mapped() {
+        let l = IpLimiter::new(IpPolicy {
+            client_max_conns: 2,
+            node_max_conns: 8,
+            client_rate: 0.0,
+            client_burst: 3.0,
+        });
+        let v4: IpAddr = "203.0.113.50".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.50".parse().unwrap();
+        let a = l.admit(v4, false).unwrap();
+        let b = l.admit(mapped, false).unwrap();
+        assert_eq!(l.open_connections(v4), 2);
+        assert_eq!(l.open_connections(mapped), 2);
+        assert!(l.admit(v4, false).is_none(), "shared connection cap");
+        assert!(l.admit(mapped, false).is_none(), "mapped sees same cap");
+        drop(a);
+        assert_eq!(l.open_connections(mapped), 1);
+        let _c = l.admit(mapped, false).unwrap();
+        drop(b);
+        drop(_c);
+        assert_eq!(l.open_connections(v4), 0);
+        // Shared token bucket: burst 3 already consumed by the three admits above.
+        assert!(
+            l.admit(v4, false).is_none(),
+            "shared bucket empty after three client admits"
+        );
+    }
+
+    #[test]
+    fn non_node_mapped_ip_still_hits_client_rate_limit() {
+        let l = IpLimiter::new(IpPolicy {
+            client_max_conns: 32,
+            node_max_conns: 8,
+            client_rate: 0.0,
+            client_burst: 2.0,
+        });
+        let mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+        let a = l.admit(mapped, false).unwrap();
+        let b = l.admit(mapped, false).unwrap();
+        assert!(
+            l.admit(mapped, false).is_none(),
+            "non-node mapped must hit client_burst"
+        );
+        drop(a);
+        drop(b);
+        // Same address as a node: rate limit waived up to node_max_conns.
+        let slots: Vec<_> = (0..8).map(|_| l.admit(mapped, true).unwrap()).collect();
+        assert!(l.admit(mapped, true).is_none());
+        drop(slots);
+    }
+
+    #[test]
+    fn pure_ipv6_node_and_client_unaffected() {
+        let l = IpLimiter::new(IpPolicy {
+            client_max_conns: 2,
+            node_max_conns: 3,
+            client_rate: 0.0,
+            client_burst: 2.0,
+        });
+        let node6: IpAddr = "2001:db8::1".parse().unwrap();
+        let client6: IpAddr = "2001:db8::2".parse().unwrap();
+        let ns: Vec<_> = (0..3).map(|_| l.admit(node6, true).unwrap()).collect();
+        assert!(l.admit(node6, true).is_none());
+        assert_eq!(l.open_connections(node6), 3);
+        let c1 = l.admit(client6, false).unwrap();
+        let c2 = l.admit(client6, false).unwrap();
+        assert!(l.admit(client6, false).is_none());
+        assert_eq!(l.open_connections(client6), 2);
+        // Node and client IPv6 addresses must not share a bucket.
+        assert_eq!(l.open_connections(node6), 3);
+        drop(ns);
+        drop(c1);
+        drop(c2);
+        assert_eq!(l.open_connections(node6), 0);
+        assert_eq!(l.open_connections(client6), 0);
     }
 }

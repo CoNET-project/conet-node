@@ -218,7 +218,8 @@ impl RouteTable {
         // Wallet readers cannot observe a newly available marker with an older node map.
         let mut authority = self.wallet_authority_available.write().expect("route lock");
         *self.own_mailbox.write().expect("route lock") = own;
-        *self.node_ips.write().expect("route lock") = map.values().map(|e| e.addr.ip()).collect();
+        *self.node_ips.write().expect("route lock") =
+            map.values().map(|e| e.addr.ip().to_canonical()).collect();
         *self.nodes.write().expect("route lock") = map;
         *authority = true;
     }
@@ -273,7 +274,10 @@ impl RouteTable {
     }
 
     pub fn is_node_ip(&self, ip: IpAddr) -> bool {
-        self.node_ips.read().expect("route lock").contains(&ip)
+        self.node_ips
+            .read()
+            .expect("route lock")
+            .contains(&ip.to_canonical())
     }
 
     pub fn set_user_route(&self, user_key: &str, node_key: &str) {
@@ -590,5 +594,46 @@ mod tests {
         // A V6 or static table does not list mailbox bits: own stays allowed.
         t.replace_nodes([("mb".to_string(), b)]);
         assert_eq!(t.resolve("u6"), Resolved::Local);
+    }
+
+    #[test]
+    fn is_node_ip_matches_v4_and_ipv4_mapped_equivalently() {
+        let t = RouteTable::new("own", Duration::from_secs(60));
+        let v4: IpAddr = "203.0.113.10".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.10".parse().unwrap();
+        t.replace_nodes([("N1".into(), SocketAddr::new(v4, 80))]);
+        assert!(t.is_node_ip(v4));
+        assert!(t.is_node_ip(mapped));
+        t.replace_nodes([("N1".into(), SocketAddr::new(mapped, 80))]);
+        assert!(t.is_node_ip(v4));
+        assert!(t.is_node_ip(mapped));
+    }
+
+    #[test]
+    fn is_node_ip_keeps_pure_ipv6_and_ipv4_compatible_distinct() {
+        let t = RouteTable::new("own", Duration::from_secs(60));
+        let pure: IpAddr = "2001:db8::1".parse().unwrap();
+        let loopback: IpAddr = "::1".parse().unwrap();
+        t.replace_nodes([
+            ("V6".into(), SocketAddr::new(pure, 80)),
+            ("L6".into(), SocketAddr::new(loopback, 80)),
+        ]);
+        assert!(t.is_node_ip(pure));
+        assert!(t.is_node_ip(loopback));
+        assert!(!t.is_node_ip("2001:db8::2".parse().unwrap()));
+        // Deprecated IPv4-compatible form is not IPv4-mapped and must not match a V4 node.
+        t.replace_nodes([("V4".into(), "10.0.0.1:80".parse().unwrap())]);
+        let compatible: IpAddr = "::10.0.0.1".parse().unwrap();
+        assert!(t.is_node_ip("10.0.0.1".parse().unwrap()));
+        assert!(!t.is_node_ip(compatible));
+    }
+
+    #[test]
+    fn is_node_ip_rejects_non_node_ipv4_mapped() {
+        let t = RouteTable::new("own", Duration::from_secs(60));
+        t.replace_nodes([("N1".into(), "203.0.113.10:80".parse().unwrap())]);
+        let other: IpAddr = "::ffff:198.51.100.20".parse().unwrap();
+        assert!(!t.is_node_ip(other));
+        assert!(!t.is_node_ip("198.51.100.20".parse().unwrap()));
     }
 }

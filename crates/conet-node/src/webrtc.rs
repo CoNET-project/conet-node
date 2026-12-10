@@ -375,7 +375,9 @@ impl Server {
         if !w::valid_ufrag(local) || local != remote {
             return false;
         }
-        let ip = src.ip();
+        // Normalize the per-IP session/bucket key only. Keep `src` as the kernel SocketAddr so
+        // dual-stack AF_INET6 UDP can still sendto the mapped peer (RNV-15).
+        let ip = src.ip().to_canonical();
         if self.sessions.len() >= self.opts.max_sessions
             || self.sessions.values().filter(|s| s.ip == ip).count()
                 >= self.opts.max_sessions_per_ip
@@ -668,5 +670,126 @@ impl Server {
         let cap = o.new_sessions_per_ip_per_min as f64;
         self.buckets
             .retain(|_, (t, at)| *t + now.duration_since(*at).as_secs_f64() * cap / 60.0 < cap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::RouteTable;
+    use crate::server::NodeCtx;
+    use crate::store::MemoryStore;
+    use si_core::{NodeNotices, RouteDecryptor, WalletSigner};
+    use std::time::Duration;
+
+    struct UnusedDeps;
+    impl RouteDecryptor for UnusedDeps {
+        fn decrypt(&self, _: &str) -> si_crypto::Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+    impl WalletSigner for UnusedDeps {
+        fn address(&self) -> String {
+            "0x0000000000000000000000000000000000000001".into()
+        }
+        fn sign_message(&self, _: &str) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+    }
+    impl NodeNotices for UnusedDeps {
+        fn sign_validator_heartbeat(&self, _: u64, _: &str) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+        fn sign_epoch(&self, _: u64) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+        fn sign_offline_chat(&self, _: &str, _: &str, _: u64) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+        fn sign_native_wakeable(&self, _: &str, _: u64) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+        fn sign_voice_call_push(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+        fn sign_webrtc_endpoint(
+            &self,
+            _: &str,
+            _: &str,
+            _: u16,
+            _: &str,
+            _: i64,
+        ) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+        fn sign_acme_dns01(&self, _: &str, _: &str, _: &str, _: i64) -> si_crypto::Result<String> {
+            unreachable!()
+        }
+    }
+
+    fn stun_binding(username: &str) -> Vec<u8> {
+        let user = username.as_bytes();
+        let mut attr = vec![0x00, 0x06];
+        attr.extend_from_slice(&(user.len() as u16).to_be_bytes());
+        attr.extend_from_slice(user);
+        while attr.len() % 4 != 0 {
+            attr.push(0);
+        }
+        let mut p = vec![0x00, 0x01];
+        p.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+        p.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        p.extend_from_slice(&[7u8; 12]);
+        p.extend_from_slice(&attr);
+        p
+    }
+
+    #[tokio::test]
+    async fn try_open_shares_session_cap_and_bucket_across_v4_and_mapped() {
+        let deps: Arc<UnusedDeps> = Arc::new(UnusedDeps);
+        let routes = Arc::new(RouteTable::new("own", Duration::from_secs(60)));
+        let ctx = Arc::new(NodeCtx::new(
+            "own".into(),
+            deps.clone(),
+            deps.clone(),
+            deps,
+            routes,
+            Arc::new(MemoryStore::default()),
+        ));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let public = sock.local_addr().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut opts = WebRtcOpts::new(public);
+        opts.max_sessions_per_ip = 2;
+        opts.new_sessions_per_ip_per_min = 100;
+        let mut srv = Server {
+            sock,
+            ctx,
+            ep: Arc::new(Endpoint::ephemeral().unwrap()),
+            opts,
+            tx,
+            sessions: HashMap::new(),
+            buckets: HashMap::new(),
+        };
+        let ufrag = "conet1ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        let pkt = stun_binding(&format!("{ufrag}:{ufrag}"));
+        let v4: SocketAddr = "198.51.100.20:40001".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:198.51.100.20]:40002".parse().unwrap();
+        let now = Instant::now();
+        assert!(srv.try_open(v4, &pkt, now));
+        assert!(srv.try_open(mapped, &pkt, now));
+        assert!(!srv.try_open("198.51.100.20:40003".parse().unwrap(), &pkt, now));
+        assert_eq!(srv.sessions.len(), 2);
+        assert!(srv.sessions.contains_key(&v4));
+        assert!(srv.sessions.contains_key(&mapped));
+        let expect: IpAddr = "198.51.100.20".parse().unwrap();
+        assert_eq!(srv.sessions[&v4].ip, expect);
+        assert_eq!(srv.sessions[&mapped].ip, expect);
     }
 }

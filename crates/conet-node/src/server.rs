@@ -212,19 +212,24 @@ pub async fn serve(listener: TcpListener, ctx: Arc<NodeCtx>) -> std::io::Result<
     tokio::spawn(crate::my_ip_address::discover(ctx.clone()));
     let slots = Arc::new(Semaphore::new(ctx.max_connections));
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, mut peer) = listener.accept().await?;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             // Over capacity: drop the connection instead of queueing without bound.
             drop(stream);
             continue;
         };
+        // Dual-stack listeners report IPv4 peers as ::ffff:a.b.c.d; normalize once so admission,
+        // node-IP exemption, and the peer handed to handlers (SSE "ipaddress", my_ip_address) share
+        // the same canonical address (RNV-15 A+ / D2).
+        let peer_ip = peer.ip().to_canonical();
         let Some(slot) = ctx
             .ip_limiter
-            .admit(peer.ip(), ctx.routes.is_node_ip(peer.ip()))
+            .admit(peer_ip, ctx.routes.is_node_ip(peer_ip))
         else {
             drop(stream);
             continue;
         };
+        peer.set_ip(peer_ip);
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -950,5 +955,31 @@ mod rpc_state_tests {
                 String::from_utf8_lossy(&response).starts_with("HTTP/1.1 503 Service Unavailable")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rnv15_sse_peer_tests {
+    use std::net::{IpAddr, SocketAddr};
+
+    /// D2 / c9: after `peer.set_ip(to_canonical())`, SSE `"ipaddress"` must be pure IPv4.
+    #[test]
+    fn sse_ipaddress_mapped_peer_emits_pure_ipv4() {
+        let mut peer: SocketAddr = "[::ffff:203.0.113.50]:443".parse().unwrap();
+        let peer_ip = peer.ip().to_canonical();
+        peer.set_ip(peer_ip);
+        let handshake = serde_json::json!({ "ipaddress": peer.ip().to_string() });
+        assert_eq!(handshake["ipaddress"], "203.0.113.50");
+        assert!(matches!(peer.ip(), IpAddr::V4(_)));
+    }
+
+    /// D2 / c9: pure IPv6 peers stay unchanged after canonicalization.
+    #[test]
+    fn sse_ipaddress_pure_ipv6_unchanged() {
+        let mut peer: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        peer.set_ip(peer.ip().to_canonical());
+        let handshake = serde_json::json!({ "ipaddress": peer.ip().to_string() });
+        assert_eq!(handshake["ipaddress"], "2001:db8::1");
+        assert!(matches!(peer.ip(), IpAddr::V6(_)));
     }
 }

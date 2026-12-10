@@ -63,7 +63,7 @@ pub fn apply(routes: &RouteTable, snap: &TableSnapshot, port: u16, min_keep: f64
         .nodes
         .iter()
         .filter_map(|n| {
-            let ip: std::net::IpAddr = n.ip.parse().ok()?;
+            let ip: std::net::IpAddr = n.ip.parse::<std::net::IpAddr>().ok()?.to_canonical();
             Some((
                 n.key_id.clone(),
                 SocketAddr::new(ip, n.port.unwrap_or(port)),
@@ -516,5 +516,29 @@ mod tests {
             "v1",
             Duration::from_secs(3600)
         ));
+    }
+
+    #[test]
+    fn apply_canonicalizes_ipv4_mapped_node_entries() {
+        let routes = RouteTable::new("own", Duration::from_secs(60));
+        let mut n = node("MAP1", None);
+        n.ip = "::ffff:203.0.113.10".into();
+        n.port = Some(9443);
+        let snap = TableSnapshot {
+            version: "v1".into(),
+            block: 1,
+            nodes: vec![n],
+            rejected: 0,
+            lists_all_active: true,
+        };
+        assert!(apply(&routes, &snap, 9000, 0.8));
+        let v4: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let mapped: std::net::IpAddr = "::ffff:203.0.113.10".parse().unwrap();
+        assert!(routes.is_node_ip(v4));
+        assert!(routes.is_node_ip(mapped));
+        assert_eq!(
+            routes.resolve("MAP1"),
+            Resolved::Remote("203.0.113.10:9443".parse().unwrap())
+        );
     }
 }

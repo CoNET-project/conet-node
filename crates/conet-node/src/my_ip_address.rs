@@ -297,15 +297,8 @@ fn transport_failure(error: reqwest::Error) -> Failure {
     }
 }
 
-fn normalize(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        IpAddr::V4(_) => ip,
-    }
-}
-
 fn public_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
-    match normalize(ip) {
+    match ip.to_canonical() {
         IpAddr::V4(ip) if crate::init_args::is_global_ipv4(ip) => Some(ip),
         _ => None,
     }
@@ -339,7 +332,7 @@ fn node_addr(node: &ChainNode) -> Option<SocketAddr> {
     {
         return None;
     }
-    let ip = normalize(node.ip.parse().ok()?);
+    let ip = node.ip.parse::<IpAddr>().ok()?.to_canonical();
     if ip.is_unspecified() || ip.is_multicast() {
         return None;
     }
@@ -368,7 +361,7 @@ fn select_peers<'a>(
         .nodes
         .iter()
         .filter(|node| is_self(node))
-        .filter_map(|node| node.ip.parse().ok().map(normalize))
+        .filter_map(|node| node.ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
         .collect();
     let is_pilot_id = |node: &ChainNode| snapshot.conet_guardian && PILOT_IDS.contains(&node.id);
     let pilot_addrs: HashSet<_> = snapshot
@@ -536,8 +529,8 @@ pub(crate) async fn discover(ctx: Arc<NodeCtx>) {
                 .nodes
                 .iter()
                 .find(|node| node.key_id.eq_ignore_ascii_case(&ctx.key_id))
-                .and_then(|node| node.ip.parse().ok())
-                .map(|registered| normalize(registered) != IpAddr::V4(ip));
+                .and_then(|node| node.ip.parse::<IpAddr>().ok())
+                .map(|registered| registered.to_canonical() != IpAddr::V4(ip));
             if prior != Some(ip) || prior_mismatch != registered_endpoint_mismatch {
                 info!(
                     candidate_kind = peer.candidate_kind(),
