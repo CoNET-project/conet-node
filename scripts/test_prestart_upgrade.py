@@ -63,11 +63,16 @@ if tool == "date":
 if tool == "dpkg-query":
     installed = get("installed")
     fmt = next((a[3:] for a in args if a.startswith("-f=")), "")
+    # Status can be set alone (for half-installed / config-files) even when Version is empty.
+    status = get("status", "install ok installed" if installed else "")
+    if "Status" in fmt:
+        if not status and not installed:
+            sys.exit(1)
+        print(status or "install ok installed")
+        sys.exit(0)
     if not installed:
         sys.exit(1)
-    if "Status" in fmt:
-        print("install ok installed")
-    elif "Version" in fmt:
+    if "Version" in fmt:
         print(installed)
     sys.exit(0)
 
@@ -321,6 +326,25 @@ class Hold(PrestartTest):
         self.assertEqual(self.reloads(), [])
         self.assertEqual(self.state_value("installed"), OLD)
 
+    def test_hold_ok_installed_with_showhold_is_held_not_not_installed(self):
+        # apt-mark hold leaves dpkg Status as "hold ok installed"; step 2 must accept it.
+        self.set_state(status="hold ok installed", held="conet-node")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=held", result.stdout)
+        self.assertNotIn("reason=not-installed", result.stdout)
+        self.assertEqual(self.lines("apt-get"), [])
+        self.assertEqual(self.reloads(), [])
+
+    def test_hold_ok_installed_without_showhold_continues_past_step_2(self):
+        # Inconsistent boundary: Status says hold, but apt-mark showhold is empty.
+        self.set_state(status="hold ok installed", held="")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("reason=not-installed", result.stdout)
+        self.assertNotIn("reason=held", result.stdout)
+        self.assertEqual(self.apt_install_order(), ["download", "install"])
+
 
 class Downgrade(PrestartTest):
     def test_lower_candidate_with_pin_1001_downloads_and_installs_with_allow_downgrades_only(self):
@@ -415,6 +439,20 @@ class FailOpen(PrestartTest):
 
     def test_package_not_installed_skips(self):
         self.set_state(installed="")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=not-installed", result.stdout)
+        self.assertEqual(self.lines("apt-get"), [])
+
+    def test_deinstall_ok_config_files_is_not_installed(self):
+        self.set_state(installed="", status="deinstall ok config-files")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reason=not-installed", result.stdout)
+        self.assertEqual(self.lines("apt-get"), [])
+
+    def test_install_ok_half_installed_is_not_installed(self):
+        self.set_state(status="install ok half-installed")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reason=not-installed", result.stdout)

@@ -84,9 +84,9 @@ if [ ! -f "$SOURCES_FILE" ]; then
   exit 0
 fi
 
-# 2. The package must be installed.
+# 2. The package must be installed (including apt-mark hold → "hold ok installed").
 status=$(dpkg-query -W -f='${Status}' "$PKG" 2>/dev/null || true)
-if [ "$status" != "install ok installed" ]; then
+if [ "$status" != "install ok installed" ] && [ "$status" != "hold ok installed" ]; then
   log "result=skipped reason=not-installed status=${status:-none}"
   exit 0
 fi
