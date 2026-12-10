@@ -1,0 +1,28 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Origin: CoNET Project
+Label: CoNET-SI Rust Pilot
+Suite: pilot
+Codename: pilot
+Date: Thu, 10 Dec 2026 08:14:42 GMT
+Architectures: amd64
+Components: main
+Description: CoNET-SI Rust packages
+SHA256:
+ 6aa130486511f7a063f36f89c4fa1c181403adf4d36511bb9a1efde34ec11130 1383 PROVENANCE.json
+ 74c9888c465d685e7abfa9cf9aa26014121d2251f3b8b9f72b73de920cc99448 822 main/binary-amd64/Packages
+-----BEGIN PGP SIGNATURE-----
+
+iQHPBAEBCAA5FiEERHuAQ2OAk3z10sxVa4eK55kkl9kFAmsaY7gbFIAAAAAABAAO
+bWFudTIsMi41KzEuMTIsMCwzAAoJEGuHiueZJJfZNVwMAJ340XVP7rWpst/Y5SaR
+NKdRGlxP7g2bYMBYvlzmrjp/kByIIfopH/PS/d1rol2q86M4Ul4u+nJpVgrwm9g+
+aEBIOZYdZTbgadUboBxOliyms/UUknxDrY9KNVbliT3az3CHdGTMNNyxULHUbkr0
+eLUXmU/QTzhdetuu/xqXM+HuNHZD9KWE9p+NpeaM7QCb9WySbXvUfNIdMgOZMpho
+SClkxSJFjavcwCmmr0Q3F2x/wBo8JR7SD7voA9/wzHBiNmN+6vZSkpOAo8pu3ubW
+iRJtXgYje4Ji59d+iTctssp4QBpzdp/KQYBteVh6b96OoIyPV8aaHewDsvo8baGp
+edFEd6aLlxOu7BuvACD80K4zvcBEr/YC40xkQwg8ZUdO7rGaPowYva9P5g4XFAaP
+VS9A0VqTh9x1dhdLX/1O/7CpJyvKVqCtP18CEvnPIL4DcbNppzeXrOKZxAB5Y5AI
+LGb5jKlw0rtvVJOWWrt6OoGhq5qJglxLvlyAQC/bDFD7cA==
+=LR/J
+-----END PGP SIGNATURE-----

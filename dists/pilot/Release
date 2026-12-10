@@ -1,0 +1,11 @@
+Origin: CoNET Project
+Label: CoNET-SI Rust Pilot
+Suite: pilot
+Codename: pilot
+Date: Thu, 10 Dec 2026 08:14:42 GMT
+Architectures: amd64
+Components: main
+Description: CoNET-SI Rust packages
+SHA256:
+ 6aa130486511f7a063f36f89c4fa1c181403adf4d36511bb9a1efde34ec11130 1383 PROVENANCE.json
+ 74c9888c465d685e7abfa9cf9aa26014121d2251f3b8b9f72b73de920cc99448 822 main/binary-amd64/Packages
