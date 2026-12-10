@@ -101,7 +101,7 @@ impl Discovery {
         {
             return None;
         }
-        request.seal(&key, peer)
+        request.seal(&key, peer.to_canonical())
     }
 }
 
@@ -1026,5 +1026,37 @@ mod tests {
         ] {
             assert!(public_ipv4(unusable.parse().unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn answer_canonicalizes_ipv4_mapped_peer() {
+        let discovery = Discovery::default();
+        let wallet = ephemeral_wallet();
+        let key = random();
+        let req_mapped = Question::new(&wallet, "1234567890ABCDEF".into(), &key);
+        let reply_mapped = discovery
+            .answer(
+                "1234567890ABCDEF",
+                "::ffff:203.0.113.50".parse().unwrap(),
+                serde_json::to_value(&req_mapped).unwrap(),
+            )
+            .expect("mapped peer receipt");
+        assert_eq!(
+            req_mapped.open(&key, reply_mapped.as_bytes()),
+            Some("203.0.113.50".parse().unwrap())
+        );
+
+        let req_v6 = Question::new(&wallet, "1234567890ABCDEF".into(), &key);
+        let reply_v6 = discovery
+            .answer(
+                "1234567890ABCDEF",
+                "2001:db8::1".parse().unwrap(),
+                serde_json::to_value(&req_v6).unwrap(),
+            )
+            .expect("pure v6 peer receipt");
+        assert_eq!(
+            req_v6.open(&key, reply_v6.as_bytes()),
+            Some("2001:db8::1".parse().unwrap())
+        );
     }
 }

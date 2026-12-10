@@ -584,7 +584,24 @@ impl Server {
         progressed
     }
 
+    /// Address given to `handle_webrtc`: canonical session IP, kernel UDP port unchanged.
+    /// `sessions` / `ToLoop::{Data,Close}` keep the original kernel `SocketAddr`.
+    fn webrtc_handler_peer(session_ip: IpAddr, kernel: SocketAddr) -> SocketAddr {
+        SocketAddr::new(session_ip, kernel.port())
+    }
+
     fn open_channel(&mut self, peer: SocketAddr, cid: ChannelId) {
+        self.open_channel_with(peer, cid, |conn, handler_peer, ctx| {
+            tokio::spawn(async move { handle_webrtc(conn, handler_peer, ctx).await });
+        });
+    }
+
+    fn open_channel_with(
+        &mut self,
+        peer: SocketAddr,
+        cid: ChannelId,
+        spawn_handler: impl FnOnce(crate::server::Conn, SocketAddr, Arc<NodeCtx>),
+    ) {
         let Some(s) = self.sessions.get_mut(&peer) else {
             return;
         };
@@ -616,8 +633,9 @@ impl Server {
                 _slot: slot,
             },
         );
+        let handler_peer = Self::webrtc_handler_peer(s.ip, peer);
         let ctx = self.ctx.clone();
-        tokio::spawn(async move { handle_webrtc(Box::new(conn), peer, ctx).await });
+        spawn_handler(Box::new(conn), handler_peer, ctx);
         // Browser → handler.
         tokio::spawn(async move {
             while let Some(bytes) = in_rx.recv().await {
@@ -791,5 +809,226 @@ mod tests {
         let expect: IpAddr = "198.51.100.20".parse().unwrap();
         assert_eq!(srv.sessions[&v4].ip, expect);
         assert_eq!(srv.sessions[&mapped].ip, expect);
+        assert_eq!(srv.buckets.len(), 1);
+        assert!(srv.buckets.contains_key(&expect));
+    }
+
+    #[tokio::test]
+    async fn try_open_v4_and_mapped_share_one_token_bucket() {
+        let deps: Arc<UnusedDeps> = Arc::new(UnusedDeps);
+        let routes = Arc::new(RouteTable::new("own", Duration::from_secs(60)));
+        let ctx = Arc::new(NodeCtx::new(
+            "own".into(),
+            deps.clone(),
+            deps.clone(),
+            deps,
+            routes,
+            Arc::new(MemoryStore::default()),
+        ));
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let public = sock.local_addr().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut opts = WebRtcOpts::new(public);
+        opts.max_sessions_per_ip = 10;
+        opts.new_sessions_per_ip_per_min = 2;
+        let mut srv = Server {
+            sock,
+            ctx,
+            ep: Arc::new(Endpoint::ephemeral().unwrap()),
+            opts,
+            tx,
+            sessions: HashMap::new(),
+            buckets: HashMap::new(),
+        };
+        let ufrag = "conet1ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        let pkt = stun_binding(&format!("{ufrag}:{ufrag}"));
+        let v4: SocketAddr = "198.51.100.20:40001".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:198.51.100.20]:40002".parse().unwrap();
+        let now = Instant::now();
+        assert!(srv.try_open(v4, &pkt, now));
+        assert!(srv.try_open(mapped, &pkt, now));
+        assert!(!srv.try_open("198.51.100.20:40003".parse().unwrap(), &pkt, now));
+        assert!(!srv.try_open("[::ffff:198.51.100.20]:40004".parse().unwrap(), &pkt, now));
+        let expect: IpAddr = "198.51.100.20".parse().unwrap();
+        assert_eq!(srv.sessions.len(), 2);
+        assert_eq!(srv.buckets.len(), 1);
+        assert!(srv.buckets.contains_key(&expect));
+    }
+
+    #[test]
+    fn webrtc_handler_peer_uses_canonical_session_ip_and_kernel_port() {
+        let kernel: SocketAddr = "[::ffff:198.51.100.20]:40002".parse().unwrap();
+        let session_ip = kernel.ip().to_canonical();
+        let got = Server::webrtc_handler_peer(session_ip, kernel);
+        assert_eq!(got.ip(), session_ip);
+        assert_eq!(got.port(), kernel.port());
+        assert_ne!(got, kernel);
+        assert!(matches!(kernel.ip(), IpAddr::V6(_)));
+        assert!(matches!(got.ip(), IpAddr::V4(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_channel_passes_canonical_peer_to_handler_and_keeps_kernel_to_loop_peer() {
+        use rand_chacha::ChaCha20Rng;
+        use rand_core::SeedableRng;
+        use serde_json::{json, Value};
+        use si_crypto::{eth::EthKey, opgp};
+
+        let g: Value =
+            serde_json::from_str(include_str!("../../../conformance/vectors/golden.json"))
+                .expect("golden vectors");
+        let (secret, key_id) = si_core::node::load_route(
+            g["keys"]["nodeB"]["armoredPrivate"].as_str().unwrap(),
+            g["keys"]["nodeB"]["passphrase"].as_str().unwrap(),
+        )
+        .unwrap();
+        let node_wallet = Arc::new(
+            EthKey::from_hex(g["wallets"]["nodeB"]["privateKey"].as_str().unwrap()).unwrap(),
+        );
+        let ctx = Arc::new(NodeCtx::new(
+            key_id,
+            Arc::new(secret),
+            node_wallet.clone(),
+            node_wallet,
+            Arc::new(RouteTable::new("own", Duration::from_secs(60))),
+            Arc::new(MemoryStore::default()),
+        ));
+
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let public = sock.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut srv = Server {
+            sock,
+            ctx,
+            ep: Arc::new(Endpoint::ephemeral().unwrap()),
+            opts: WebRtcOpts::new(public),
+            tx,
+            sessions: HashMap::new(),
+            buckets: HashMap::new(),
+        };
+        let ufrag = "conet1ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        let pkt = stun_binding(&format!("{ufrag}:{ufrag}"));
+        let mapped: SocketAddr = "[::ffff:198.51.100.20]:40002".parse().unwrap();
+        assert!(srv.try_open(mapped, &pkt, Instant::now()));
+        assert!(srv.sessions.contains_key(&mapped));
+
+        // 1. Direct proof that `open_channel_with` passes canonical V4:port to the handler.
+        let cid_probe = srv
+            .sessions
+            .get_mut(&mapped)
+            .unwrap()
+            .rtc
+            .direct_api()
+            .create_data_channel(Default::default());
+        let mut handed_peer = None;
+        srv.open_channel_with(mapped, cid_probe, |_conn, handler_peer, _ctx| {
+            handed_peer = Some(handler_peer);
+        });
+        assert_eq!(
+            handed_peer,
+            Some("198.51.100.20:40002".parse::<SocketAddr>().unwrap())
+        );
+        srv.sessions
+            .get_mut(&mapped)
+            .unwrap()
+            .chans
+            .remove(&cid_probe);
+
+        // 2. End-to-end `open_channel` -> `handle_webrtc` -> `legacy_chat_listen` SSE + `ToLoop`.
+        let cid = srv
+            .sessions
+            .get_mut(&mapped)
+            .unwrap()
+            .rtc
+            .direct_api()
+            .create_data_channel(Default::default());
+        srv.open_channel(mapped, cid);
+        assert!(srv.sessions.contains_key(&mapped));
+
+        let client =
+            EthKey::from_hex(g["wallets"]["client"]["privateKey"].as_str().unwrap()).unwrap();
+        let cmd = json!({
+            "command": "mining",
+            "listenKind": "chat",
+            "walletAddress": client.address(),
+            "timestamp": 1_794_005_886u64,
+        })
+        .to_string();
+        let sig = client.sign_message(&cmd).unwrap();
+        let inner = B64.encode(json!({ "message": cmd, "signMessage": sig }).to_string());
+        let to =
+            opgp::PublicCert::from_armor(g["keys"]["nodeB"]["armoredPublic"].as_str().unwrap())
+                .unwrap();
+        let armor = opgp::encrypt(
+            ChaCha20Rng::from_seed([11; 32]),
+            inner.as_bytes(),
+            &to,
+            opgp::EncryptOpts {
+                text: true,
+                zlib: true,
+                sign_with: None,
+            },
+        )
+        .unwrap();
+        let body = json!({ "data": armor }).to_string();
+        let req = format!(
+            "POST /post HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let inbound = srv.sessions[&mapped].chans[&cid].inbound.clone();
+        inbound.send(req.into_bytes()).await.unwrap();
+
+        let mut sse_buf = Vec::new();
+        let sse_line = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match rx.recv().await.expect("ToLoop message") {
+                    ToLoop::Data {
+                        peer,
+                        cid: got_cid,
+                        bytes,
+                        ..
+                    } => {
+                        if got_cid == cid {
+                            assert_eq!(peer, mapped, "ToLoop::Data must keep kernel SocketAddr");
+                            sse_buf.extend_from_slice(&bytes);
+                            if let Some(i) = sse_buf.windows(6).position(|w| w == b"data: ") {
+                                if let Some(rel) = sse_buf[i + 6..].iter().position(|b| *b == b'\n')
+                                {
+                                    let raw = &sse_buf[i + 6..i + 6 + rel];
+                                    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                                    break String::from_utf8(raw.to_vec()).expect("sse json");
+                                }
+                            }
+                        }
+                    }
+                    ToLoop::Close { peer, cid: got_cid } => {
+                        assert_eq!(peer, mapped, "ToLoop::Close must keep kernel SocketAddr");
+                        assert_ne!(got_cid, cid, "active channel closed before SSE data");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("SSE response from handle_webrtc");
+        let sse_json: Value = serde_json::from_str(&sse_line).expect("parse SSE json");
+        assert_eq!(sse_json["ipaddress"], "198.51.100.20");
+
+        drop(inbound);
+        srv.sessions.get_mut(&mapped).unwrap().chans.remove(&cid);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match rx.recv().await.expect("ToLoop::Close") {
+                    ToLoop::Close { peer, cid: got_cid } if got_cid == cid => {
+                        assert_eq!(peer, mapped, "ToLoop::Close must keep kernel SocketAddr");
+                        break;
+                    }
+                    ToLoop::Data { peer, .. } | ToLoop::Close { peer, .. } => {
+                        assert_eq!(peer, mapped);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("ToLoop::Close after closing data channel");
     }
 }

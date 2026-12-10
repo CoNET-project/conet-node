@@ -80,7 +80,7 @@ async fn get_root(connect: SocketAddr) -> Option<u16> {
 }
 
 /// Probe whether this OS dual-stack listener reports IPv4 peers as `::ffff:…`.
-async fn observes_ipv4_mapped(listener_addr: SocketAddr) -> bool {
+async fn observes_ipv4_mapped() -> bool {
     let probe = TcpListener::bind("[::]:0").await.unwrap();
     let addr = probe.local_addr().unwrap();
     let connect_to = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), addr.port());
@@ -90,21 +90,21 @@ async fn observes_ipv4_mapped(listener_addr: SocketAddr) -> bool {
     });
     let _c = TcpStream::connect(connect_to).await.unwrap();
     let peer = join.await.unwrap();
-    let _ = listener_addr; // keep signature tied to the dual-stack setup under test
     matches!(peer.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_stack_tcp_listener_admits_ipv4_node_above_client_limits() {
     let addr = start_plain(true).await;
-    let mapped = observes_ipv4_mapped(addr).await;
+    let mapped = observes_ipv4_mapped().await;
+    #[cfg(target_os = "linux")]
+    assert!(
+        mapped,
+        "Linux dual-stack TCP accept must observe ::ffff:127.0.0.1 (check net.ipv6.bindv6only=0)"
+    );
+    #[cfg(not(target_os = "linux"))]
     if !mapped {
-        eprintln!(
-            "note: OS did not return ::ffff:127.0.0.1 for IPv4→[::] TCP accept; \
-             continuing with canonicalization-based admission checks (common on macOS)"
-        );
-    } else {
-        assert!(mapped);
+        eprintln!("note: non-Linux OS did not return ::ffff:127.0.0.1 for IPv4->[::] TCP accept");
     }
     let connect = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), addr.port());
     let mut ok = 0usize;
@@ -115,10 +115,32 @@ async fn dual_stack_tcp_listener_admits_ipv4_node_above_client_limits() {
     }
     assert_eq!(ok, 10, "node IPv4 must clear client_burst/client_max_conns");
 
+    let barrier = Arc::new(tokio::sync::Barrier::new(6));
     let mut handles = Vec::new();
     for _ in 0..5 {
-        handles.push(tokio::spawn(async move { get_root(connect).await }));
+        let barrier = barrier.clone();
+        handles.push(tokio::spawn(async move {
+            let mut s = match TcpStream::connect(connect).await {
+                Ok(s) => s,
+                Err(_) => return None,
+            };
+            barrier.wait().await;
+            if s.write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut out)).await;
+            if out.is_empty() {
+                return None;
+            }
+            let t = String::from_utf8_lossy(&out);
+            t.split(' ').nth(1).and_then(|x| x.parse().ok())
+        }));
     }
+    barrier.wait().await;
     let mut concurrent_ok = 0usize;
     for h in handles {
         if h.await.unwrap() == Some(200) {
@@ -267,6 +289,9 @@ async fn dual_stack_udp_recv_from_observes_ipv4_mapped_and_canonicalizes() {
         IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
             assert_eq!(v6.to_ipv4_mapped().unwrap(), std::net::Ipv4Addr::LOCALHOST);
             sock.send_to(b"pong", src).await.expect("sendto mapped src");
+            let mut rbuf = [0u8; 16];
+            let (rn, _) = client.recv_from(&mut rbuf).await.unwrap();
+            assert_eq!(&rbuf[..rn], b"pong");
             let v4_peer = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), src.port());
             let err = sock
                 .send_to(b"x", v4_peer)
@@ -275,13 +300,18 @@ async fn dual_stack_udp_recv_from_observes_ipv4_mapped_and_canonicalizes() {
             let _ = err;
         }
         other => {
-            eprintln!(
-                "note: OS UDP recv_from returned {other} instead of ::ffff:127.0.0.1; \
-                 to_canonical() still yields 127.0.0.1 (common on macOS / bindv6only=1)"
-            );
-            sock.send_to(b"pong", src)
-                .await
-                .expect("sendto original src");
+            #[cfg(target_os = "linux")]
+            panic!("Linux dual-stack UDP recv_from must observe ::ffff:127.0.0.1, got {other}");
+            #[cfg(not(target_os = "linux"))]
+            {
+                eprintln!(
+                    "note: OS UDP recv_from returned {other} instead of ::ffff:127.0.0.1; \
+                     to_canonical() still yields 127.0.0.1 (common on macOS / bindv6only=1)"
+                );
+                sock.send_to(b"pong", src)
+                    .await
+                    .expect("sendto original src");
+            }
         }
     }
 }

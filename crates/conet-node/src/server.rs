@@ -250,10 +250,12 @@ pub(crate) async fn handle_webrtc(stream: Conn, peer: SocketAddr, ctx: Arc<NodeC
 
 async fn handle_connection(
     mut stream: Conn,
-    peer: SocketAddr,
+    mut peer: SocketAddr,
     ctx: Arc<NodeCtx>,
     direct_tcp: bool,
 ) {
+    // RNV-15: one bucket for IPv4 and ::ffff:a.b.c.d, including SSE "ipaddress".
+    peer.set_ip(peer.ip().to_canonical());
     let req = match http::read_request(&mut stream, &ctx.limits).await {
         Ok(r) => r,
         Err(ReadError::Closed) => return,
@@ -960,26 +962,158 @@ mod rpc_state_tests {
 
 #[cfg(test)]
 mod rnv15_sse_peer_tests {
+    use super::handle;
+    use crate::route::RouteTable;
+    use crate::store::MemoryStore;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+    use serde_json::{json, Value};
+    use si_crypto::eth::EthKey;
+    use si_crypto::opgp;
     use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// D2 / c9: after `peer.set_ip(to_canonical())`, SSE `"ipaddress"` must be pure IPv4.
-    #[test]
-    fn sse_ipaddress_mapped_peer_emits_pure_ipv4() {
-        let mut peer: SocketAddr = "[::ffff:203.0.113.50]:443".parse().unwrap();
-        let peer_ip = peer.ip().to_canonical();
-        peer.set_ip(peer_ip);
-        let handshake = serde_json::json!({ "ipaddress": peer.ip().to_string() });
-        assert_eq!(handshake["ipaddress"], "203.0.113.50");
-        assert!(matches!(peer.ip(), IpAddr::V4(_)));
+    fn golden() -> Value {
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/vectors/golden.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
     }
 
-    /// D2 / c9: pure IPv6 peers stay unchanged after canonicalization.
-    #[test]
-    fn sse_ipaddress_pure_ipv6_unchanged() {
-        let mut peer: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        peer.set_ip(peer.ip().to_canonical());
-        let handshake = serde_json::json!({ "ipaddress": peer.ip().to_string() });
-        assert_eq!(handshake["ipaddress"], "2001:db8::1");
+    fn signed_armor(g: &Value, cmd: Value, seed: u8) -> (String, [u8; 32]) {
+        let message = cmd.to_string();
+        let sig = EthKey::from_hex(g["wallets"]["client"]["privateKey"].as_str().unwrap())
+            .unwrap()
+            .sign_message(&message)
+            .unwrap();
+        let inner = B64.encode(json!({ "message": message, "signMessage": sig }).to_string());
+        let to =
+            opgp::PublicCert::from_armor(g["keys"]["nodeB"]["armoredPublic"].as_str().unwrap())
+                .unwrap();
+        let armor = opgp::encrypt(
+            ChaCha20Rng::from_seed([seed; 32]),
+            inner.as_bytes(),
+            &to,
+            opgp::EncryptOpts {
+                text: true,
+                zlib: true,
+                sign_with: None,
+            },
+        )
+        .unwrap();
+        (armor, [0x11; 32])
+    }
+
+    fn listen_ctx(g: &Value) -> Arc<super::NodeCtx> {
+        let (secret, key_id) = si_core::node::load_route(
+            g["keys"]["nodeB"]["armoredPrivate"].as_str().unwrap(),
+            g["keys"]["nodeB"]["passphrase"].as_str().unwrap(),
+        )
+        .unwrap();
+        let wallet = Arc::new(
+            EthKey::from_hex(g["wallets"]["nodeB"]["privateKey"].as_str().unwrap()).unwrap(),
+        );
+        let notices = Arc::new(
+            EthKey::from_hex(g["wallets"]["nodeB"]["privateKey"].as_str().unwrap()).unwrap(),
+        );
+        Arc::new(super::NodeCtx::new(
+            key_id,
+            Arc::new(secret),
+            wallet,
+            notices,
+            Arc::new(RouteTable::new("own", Duration::from_secs(60))),
+            Arc::new(MemoryStore::default()),
+        ))
+    }
+
+    async fn post_and_read_sse_data(peer: SocketAddr, armor: &str) -> String {
+        let g = golden();
+        let ctx = listen_ctx(&g);
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let task = tokio::spawn(handle(Box::new(server), peer, ctx));
+        let body = json!({ "data": armor }).to_string();
+        let req = format!(
+            "POST /post HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let line = loop {
+            if let Some(i) = buf.windows(6).position(|w| w == b"data: ") {
+                if let Some(rel) = buf[i + 6..].iter().position(|b| *b == b'\n') {
+                    let raw = &buf[i + 6..i + 6 + rel];
+                    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    break String::from_utf8(raw.to_vec()).expect("sse data line");
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for SSE data, got: {}",
+                    String::from_utf8_lossy(&buf)
+                );
+            }
+            let mut tmp = [0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(8), client.read(&mut tmp))
+                .await
+                .expect("sse read timeout")
+                .expect("sse read");
+            if n == 0 {
+                panic!(
+                    "eof before SSE data, got: {}",
+                    String::from_utf8_lossy(&buf)
+                );
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        drop(client);
+        task.abort();
+        line
+    }
+
+    /// Mapped peer drives production `mailbox_listen`; SSE `ipaddress` is canonical IPv4.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_ipaddress_mapped_peer_drives_mailbox_listen() {
+        let g = golden();
+        let signer =
+            EthKey::from_hex(g["wallets"]["client"]["privateKey"].as_str().unwrap()).unwrap();
+        let stream_key = B64.encode([0x11u8; 32]);
+        let cmd = json!({
+            "command": "mailbox_listen",
+            "walletAddress": signer.address(),
+            "streamKey": stream_key,
+            "timestamp": 1_794_005_886u64,
+        });
+        let (armor, key) = signed_armor(&g, cmd, 7);
+        let peer: SocketAddr = "[::ffff:203.0.113.50]:443".parse().unwrap();
+        assert!(matches!(peer.ip(), IpAddr::V6(_)));
+        let line = post_and_read_sse_data(peer, &armor).await;
+        let (plain, _) = si_core::open_mailbox(&line, &key).expect("decrypt mailbox sse");
+        let v: Value = serde_json::from_str(&plain).unwrap();
+        assert_eq!(v["ipaddress"], "203.0.113.50");
+    }
+
+    /// Pure IPv6 peer drives production `legacy_chat_listen`; `ipaddress` stays unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_ipaddress_pure_ipv6_drives_legacy_chat_listen() {
+        let g = golden();
+        let signer =
+            EthKey::from_hex(g["wallets"]["client"]["privateKey"].as_str().unwrap()).unwrap();
+        let cmd = json!({
+            "command": "mining",
+            "listenKind": "chat",
+            "walletAddress": signer.address(),
+            "timestamp": 1_794_005_886u64,
+        });
+        let (armor, _) = signed_armor(&g, cmd, 9);
+        let peer: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let line = post_and_read_sse_data(peer, &armor).await;
+        let v: Value = serde_json::from_str(&line).expect("plain legacy sse json");
+        assert_eq!(v["ipaddress"], "2001:db8::1");
         assert!(matches!(peer.ip(), IpAddr::V6(_)));
     }
 }
