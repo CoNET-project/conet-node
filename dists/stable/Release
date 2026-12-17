@@ -2,10 +2,10 @@ Origin: CoNET Project
 Label: CoNET-SI Rust
 Suite: stable
 Codename: stable
-Date: Wed, 16 Dec 2026 18:17:55 GMT
+Date: Thu, 17 Dec 2026 06:44:00 GMT
 Architectures: amd64
 Components: main
 Description: CoNET-SI Rust packages
 SHA256:
- edbac85871d0bc79b6643aaa687aa6f12534b813f0428eeb61befc1855624e56 13742 PROVENANCE.json
- e06380c4eebd17b12a60c2c91b64131650638cf64aee3443b3c321e6bccb8c76 7881 main/binary-amd64/Packages
+ 45b5f8708a8019df55a9121269dc96c55223dca9a3a174ed20165cc821f18fe2 15101 PROVENANCE.json
+ 1796d9934f8a383235299faf11fccf24a794222a88950a6293010e76d8d5f030 8704 main/binary-amd64/Packages
