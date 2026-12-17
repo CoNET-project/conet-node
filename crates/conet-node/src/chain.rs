@@ -890,6 +890,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn node_table_read_does_not_retry_a_non_2xx_with_an_unreadable_body() {
+        let truncated =
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"jsonrpc\""
+                .to_string();
+        let (result, page_requests) = read_with_failing_page(Reply::Short(truncated)).await;
+        assert!(result.is_err(), "a non-2xx answer must fail the read");
+        assert_eq!(
+            page_requests, 1,
+            "a non-2xx status is final even when its body cannot be read"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_table_read_retries_a_transport_failure_on_the_proof_request() {
+        let (rpc, log, task) = fake_rpc(|req, attempt| match req["method"].as_str() {
+            Some("eth_getProof") if attempt < 2 => Reply::Silent,
+            Some("eth_getProof") => Reply::Full(rpc_reply(storage_proof())),
+            _ => Reply::Full(empty_page()),
+        })
+        .await;
+        let table = GuardianV6::new(rpc).read(1_000).await;
+        task.abort();
+        table.expect("the proof request must be retried and the read must succeed");
+        assert_eq!(count_calls(&log, "eth_getProof"), 3);
+        assert_eq!(count_calls(&log, "eth_call"), 1);
+        let proofs: Vec<Value> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "eth_getProof")
+            .cloned()
+            .collect();
+        assert!(
+            proofs.iter().all(|p| p["params"] == proofs[0]["params"]),
+            "every proof retry must repeat the same block"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_chain_calls_do_not_retry_a_transport_failure() {
+        let address = "0x0000000000000000000000000000000000000001";
+        let (rpc, log, task) = fake_rpc(|_, _| Reply::Silent).await;
+        let storage = rpc.storage_root(address, 1_000).await;
+        assert!(
+            storage.is_err(),
+            "storage_root must fail on a dropped connection"
+        );
+        assert_eq!(
+            count_calls(&log, "eth_getProof"),
+            1,
+            "storage_root is not retried"
+        );
+        let call = rpc.eth_call(address, vec![], Some(1_000)).await;
+        task.abort();
+        assert!(call.is_err(), "eth_call must fail on a dropped connection");
+        assert_eq!(count_calls(&log, "eth_call"), 1, "eth_call is not retried");
+    }
+
     #[test]
     fn node_compatible_base64() {
         assert_eq!(node_base64_decode("aGVsbG8="), b"hello");
