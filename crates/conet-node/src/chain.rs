@@ -628,6 +628,169 @@ mod tests {
         }
     }
 
+    use std::sync::{Arc, Mutex};
+
+    /// One scripted answer from the fake RPC endpoint.
+    #[derive(Clone)]
+    enum Reply {
+        /// A complete HTTP response; the connection then closes.
+        Full(String),
+        /// The request is read, then the connection closes with no response bytes.
+        Silent,
+        /// Headers promise more body than is sent; the connection then closes.
+        Short(String),
+    }
+
+    fn http_reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn rpc_reply(result: Value) -> String {
+        http_reply(
+            "200 OK",
+            &json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
+        )
+    }
+
+    fn storage_proof() -> Value {
+        json!({ "storageHash": format!("0x{}", "11".repeat(32)) })
+    }
+
+    /// ABI encoding of an empty `getAllNodes` result: one offset word, then a zero length.
+    fn empty_page() -> String {
+        rpc_reply(json!(format!("0x{:064x}{:064x}", 0x20, 0)))
+    }
+
+    /// Serves JSON-RPC on 127.0.0.1, one connection per request. `script` receives the request
+    /// body and how many earlier requests had the same method and params, and picks the reply.
+    async fn fake_rpc<F>(script: F) -> (Rpc, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&Value, usize) -> Reply + Send + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = Rpc::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let log = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = log.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = crate::http::read_request(&mut stream, &Default::default())
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let attempt = {
+                    let mut log = seen.lock().unwrap();
+                    let earlier = log
+                        .iter()
+                        .filter(|r| r["method"] == body["method"] && r["params"] == body["params"])
+                        .count();
+                    log.push(body.clone());
+                    earlier
+                };
+                match script(&body, attempt) {
+                    Reply::Full(text) | Reply::Short(text) => {
+                        let _ = stream.write_all(text.as_bytes()).await;
+                    }
+                    Reply::Silent => {}
+                }
+            }
+        });
+        (rpc, log, task)
+    }
+
+    fn count_calls(log: &Arc<Mutex<Vec<Value>>>, method: &str) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == method)
+            .count()
+    }
+
+    /// Reads a one-page table whose first `eth_call` gets `page`; the proof always succeeds.
+    async fn read_with_failing_page(page: Reply) -> (Result<TableSnapshot, ChainError>, usize) {
+        let (rpc, log, task) = fake_rpc(move |req, _| match req["method"].as_str() {
+            Some("eth_getProof") => Reply::Full(rpc_reply(storage_proof())),
+            _ => page.clone(),
+        })
+        .await;
+        let result = GuardianV6::new(rpc).read(1_000).await;
+        task.abort();
+        (result, count_calls(&log, "eth_call"))
+    }
+
+    #[tokio::test]
+    async fn node_table_read_retries_a_transport_failure_on_the_same_page() {
+        let (control_rpc, _, control_task) = fake_rpc(|req, _| match req["method"].as_str() {
+            Some("eth_getProof") => Reply::Full(rpc_reply(storage_proof())),
+            _ => Reply::Full(empty_page()),
+        })
+        .await;
+        let control = GuardianV6::new(control_rpc).read(1_000).await.unwrap();
+        control_task.abort();
+
+        let (rpc, log, task) = fake_rpc(|req, attempt| match req["method"].as_str() {
+            Some("eth_getProof") => Reply::Full(rpc_reply(storage_proof())),
+            _ if attempt < 2 => Reply::Silent,
+            _ => Reply::Full(empty_page()),
+        })
+        .await;
+        let table = GuardianV6::new(rpc).read(1_000).await;
+        task.abort();
+        let table = table.expect("the failed page must be retried and the read must succeed");
+        assert_eq!(table.version, control.version);
+        assert_eq!(table.block, control.block);
+        assert_eq!(table.nodes.len(), control.nodes.len());
+        assert_eq!(table.rejected, control.rejected);
+
+        let calls: Vec<Value> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "eth_call")
+            .cloned()
+            .collect();
+        assert_eq!(calls.len(), 3, "two dropped attempts, then one answered page");
+        assert!(
+            calls.iter().all(|c| c["params"] == calls[0]["params"]),
+            "every retry must repeat the same block and start"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_table_read_gives_up_after_four_transport_failures() {
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"jsonrpc\""
+            .to_string();
+        for page in [Reply::Silent, Reply::Short(truncated)] {
+            let (result, page_requests) = read_with_failing_page(page).await;
+            assert!(result.is_err(), "four failed attempts must fail the whole read");
+            assert_eq!(
+                page_requests, 4,
+                "one attempt and three retries, then no fifth request"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn node_table_read_does_not_retry_rpc_or_http_errors() {
+        let rpc_error = http_reply(
+            "200 OK",
+            &json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "execution reverted"}})
+                .to_string(),
+        );
+        let http_500 = http_reply("500 Internal Server Error", "node busy");
+        for page in [Reply::Full(rpc_error), Reply::Full(http_500)] {
+            let (result, page_requests) = read_with_failing_page(page).await;
+            assert!(result.is_err(), "the error must fail the read at once");
+            assert_eq!(page_requests, 1, "RPC and HTTP errors are not retried");
+        }
+    }
+
     #[test]
     fn node_compatible_base64() {
         assert_eq!(node_base64_decode("aGVsbG8="), b"hello");
