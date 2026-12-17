@@ -88,7 +88,10 @@ impl Rpc {
         let status = resp.status();
         let bytes = match resp.bytes().await {
             Ok(bytes) => bytes,
-            Err(e) => return Err(RequestFailure::transport(e)),
+            // A 2xx body that cannot be read is a transport failure. A non-2xx answer is final
+            // even then; its error text is the same `ce(e)` as before.
+            Err(e) if status.is_success() => return Err(RequestFailure::transport(e)),
+            Err(e) => return Err(RequestFailure::final_error(ce(e))),
         };
         decode_response(status, &bytes).map_err(RequestFailure::final_error)
     }
