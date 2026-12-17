@@ -72,64 +72,57 @@ impl Rpc {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ChainError> {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let resp = self
-            .http
-            .post(&self.url)
-            .json(&body)
-            .send()
+        self.send_request(method, params)
             .await
-            .map_err(ce)?;
+            .map_err(|failure| failure.error)
+    }
+
+    /// One JSON-RPC request. Only a send error, a timeout, or a body read error is marked as a
+    /// transport failure; everything decoded from the response is final.
+    async fn send_request(&self, method: &str, params: Value) -> Result<Value, RequestFailure> {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let resp = match self.http.post(&self.url).json(&body).send().await {
+            Ok(resp) => resp,
+            Err(e) => return Err(RequestFailure::transport(e)),
+        };
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(ce)?;
-        if !status.is_success() {
-            // A JSON-RPC error object keeps its message (revert data is read from it), the same as
-            // on a 200. Any other non-2xx body is not echoed: only the HTTP code is reported.
-            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                if let Some(response) = v.as_object() {
-                    if response.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-                        && response.get("id").and_then(Value::as_i64) == Some(1)
-                        && !response.contains_key("result")
-                    {
-                        if let Some(e) = response.get("error") {
-                            if valid_rpc_error(e) {
-                                return Err(ChainError(e.to_string()));
-                            }
-                        }
-                    }
+        let bytes = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(e) => return Err(RequestFailure::transport(e)),
+        };
+        decode_response(status, &bytes).map_err(RequestFailure::final_error)
+    }
+
+    /// `call` for node table reads: a transport failure is retried with the same body, up to
+    /// `NODE_TABLE_TRANSPORT_RETRIES` more times, `NODE_TABLE_RETRY_DELAY` apart.
+    async fn call_with_retry(&self, method: &str, params: Value) -> Result<Value, ChainError> {
+        let mut retries_left = NODE_TABLE_TRANSPORT_RETRIES;
+        loop {
+            match self.send_request(method, params.clone()).await {
+                Ok(value) => return Ok(value),
+                Err(failure) if failure.transport && retries_left > 0 => {
+                    retries_left -= 1;
+                    tokio::time::sleep(NODE_TABLE_RETRY_DELAY).await;
                 }
+                Err(failure) => return Err(failure.error),
             }
-            return Err(ChainError(format!("rpc HTTP {}", status.as_u16())));
         }
-        let v: Value = serde_json::from_slice(&bytes).map_err(ce)?;
-        let response = v
-            .as_object()
-            .ok_or_else(|| ChainError("JSON-RPC response is not an object".into()))?;
-        if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Err(ChainError(
-                "JSON-RPC response has invalid jsonrpc version".into(),
-            ));
-        }
-        if response.get("id").and_then(Value::as_i64) != Some(1) {
-            return Err(ChainError(
-                "JSON-RPC response id does not match request".into(),
-            ));
-        }
-        match (response.get("result"), response.get("error")) {
-            (Some(result), None) => Ok(result.clone()),
-            (None, Some(error)) => {
-                if !valid_rpc_error(error) {
-                    return Err(ChainError("JSON-RPC error has invalid shape".into()));
-                }
-                Err(ChainError(error.to_string()))
-            }
-            (Some(_), Some(_)) => Err(ChainError(
-                "JSON-RPC response contains both result and error".into(),
-            )),
-            (None, None) => Err(ChainError(
-                "JSON-RPC response has neither result nor error".into(),
-            )),
-        }
+    }
+
+    /// `eth_call` pinned to `block`, retrying transport failures (node table pages only).
+    async fn eth_call_retrying(
+        &self,
+        to: &str,
+        data: Vec<u8>,
+        block: u64,
+    ) -> Result<Vec<u8>, ChainError> {
+        let v = self
+            .call_with_retry(
+                "eth_call",
+                json!([{ "to": to, "data": format!("0x{}", hex::encode(data)) }, format!("0x{block:x}")]),
+            )
+            .await?;
+        parse_rpc_data(&v, "eth_call")
     }
 
     pub async fn block_number(&self) -> Result<u64, ChainError> {
@@ -171,16 +164,101 @@ impl Rpc {
         let v = self
             .call("eth_getProof", json!([addr, [], format!("0x{block:x}")]))
             .await?;
-        let hash = v
-            .get("storageHash")
-            .ok_or_else(|| ChainError("no storageHash".into()))?;
-        let bytes = parse_rpc_data(hash, "eth_getProof.storageHash")?;
-        if bytes.len() != 32 {
-            return Err(ChainError(
-                "eth_getProof.storageHash is not 32 bytes".into(),
-            ));
+        storage_root_of(&v)
+    }
+}
+
+/// The `storageHash` of an `eth_getProof` result, which must be 32 bytes.
+fn storage_root_of(v: &Value) -> Result<String, ChainError> {
+    let hash = v
+        .get("storageHash")
+        .ok_or_else(|| ChainError("no storageHash".into()))?;
+    let bytes = parse_rpc_data(hash, "eth_getProof.storageHash")?;
+    if bytes.len() != 32 {
+        return Err(ChainError(
+            "eth_getProof.storageHash is not 32 bytes".into(),
+        ));
+    }
+    Ok(format!("0x{}", hex::encode(bytes)))
+}
+
+/// Node table reads retry a transport failure of one request this many more times ...
+const NODE_TABLE_TRANSPORT_RETRIES: u32 = 3;
+/// ... waiting this long before each retry.
+const NODE_TABLE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Why one JSON-RPC request failed. `transport` is set only for a send error, a timeout, or a
+/// body read error.
+struct RequestFailure {
+    error: ChainError,
+    transport: bool,
+}
+
+impl RequestFailure {
+    fn transport<E: std::fmt::Display>(e: E) -> Self {
+        Self {
+            error: ce(e),
+            transport: true,
         }
-        Ok(format!("0x{}", hex::encode(bytes)))
+    }
+
+    fn final_error(error: ChainError) -> Self {
+        Self {
+            error,
+            transport: false,
+        }
+    }
+}
+
+/// Decode a JSON-RPC response body that arrived completely.
+fn decode_response(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, ChainError> {
+    if !status.is_success() {
+        // A JSON-RPC error object keeps its message (revert data is read from it), the same as
+        // on a 200. Any other non-2xx body is not echoed: only the HTTP code is reported.
+        if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+            if let Some(response) = v.as_object() {
+                if response.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                    && response.get("id").and_then(Value::as_i64) == Some(1)
+                    && !response.contains_key("result")
+                {
+                    if let Some(e) = response.get("error") {
+                        if valid_rpc_error(e) {
+                            return Err(ChainError(e.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        return Err(ChainError(format!("rpc HTTP {}", status.as_u16())));
+    }
+    let v: Value = serde_json::from_slice(bytes).map_err(ce)?;
+    let response = v
+        .as_object()
+        .ok_or_else(|| ChainError("JSON-RPC response is not an object".into()))?;
+    if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(ChainError(
+            "JSON-RPC response has invalid jsonrpc version".into(),
+        ));
+    }
+    if response.get("id").and_then(Value::as_i64) != Some(1) {
+        return Err(ChainError(
+            "JSON-RPC response id does not match request".into(),
+        ));
+    }
+    match (response.get("result"), response.get("error")) {
+        (Some(result), None) => Ok(result.clone()),
+        (None, Some(error)) => {
+            if !valid_rpc_error(error) {
+                return Err(ChainError("JSON-RPC error has invalid shape".into()));
+            }
+            Err(ChainError(error.to_string()))
+        }
+        (Some(_), Some(_)) => Err(ChainError(
+            "JSON-RPC response contains both result and error".into(),
+        )),
+        (None, None) => Err(ChainError(
+            "JSON-RPC response has neither result nor error".into(),
+        )),
     }
 }
 
@@ -361,7 +439,17 @@ impl NodeSource for GuardianV6 {
 
     fn read(&self, block: u64) -> BoxFut<'_, Result<TableSnapshot, ChainError>> {
         Box::pin(async move {
-            let version = self.rpc.storage_root(&self.address, block).await?;
+            // Every request of this read, the proof and each page, retries a transport failure at
+            // the same block and start. Any other failure, or a page that keeps failing, fails the
+            // whole read; no partial table is returned.
+            let proof = self
+                .rpc
+                .call_with_retry(
+                    "eth_getProof",
+                    json!([self.address.as_str(), [], format!("0x{block:x}")]),
+                )
+                .await?;
+            let version = storage_root_of(&proof)?;
             let mut nodes = vec![];
             let mut seen = std::collections::HashSet::new();
             let mut rejected = 0;
@@ -372,7 +460,10 @@ impl NodeSource for GuardianV6 {
                     length: U256::from(self.page),
                 }
                 .abi_encode();
-                let raw = self.rpc.eth_call(&self.address, data, Some(block)).await?;
+                let raw = self
+                    .rpc
+                    .eth_call_retrying(&self.address, data, block)
+                    .await?;
                 let rows = getAllNodesCall::abi_decode_returns(&raw).map_err(ce)?;
                 if rows.is_empty() {
                     // Pinned to one block: the root must not have moved under us.
@@ -755,7 +846,11 @@ mod tests {
             .filter(|r| r["method"] == "eth_call")
             .cloned()
             .collect();
-        assert_eq!(calls.len(), 3, "two dropped attempts, then one answered page");
+        assert_eq!(
+            calls.len(),
+            3,
+            "two dropped attempts, then one answered page"
+        );
         assert!(
             calls.iter().all(|c| c["params"] == calls[0]["params"]),
             "every retry must repeat the same block and start"
@@ -764,11 +859,15 @@ mod tests {
 
     #[tokio::test]
     async fn node_table_read_gives_up_after_four_transport_failures() {
-        let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"jsonrpc\""
-            .to_string();
+        let truncated =
+            "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"jsonrpc\""
+                .to_string();
         for page in [Reply::Silent, Reply::Short(truncated)] {
             let (result, page_requests) = read_with_failing_page(page).await;
-            assert!(result.is_err(), "four failed attempts must fail the whole read");
+            assert!(
+                result.is_err(),
+                "four failed attempts must fail the whole read"
+            );
             assert_eq!(
                 page_requests, 4,
                 "one attempt and three retries, then no fifth request"
